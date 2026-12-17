@@ -22,6 +22,8 @@ struct NpuOptions {
     // Fault-only, private files; immutable commands/geometry, never activations.
     std::string failure_dump_dir;
     std::vector<int> worker_cpus; // Four persistent pair workers.
+    int worker_rt_priority=-1; // -1: FIFO 5 with pinned workers, 0: inherit, 1..99: FIFO priority.
+    bool direct_dispatch=true; // Four idle workers can take a complete group directly.
     bool verify_outputs=false;
     // Treat all eight TFACCs as equal compute capacity. Workload gates are
     // tunable, not calibrated timings; any idle pair may execute a shard.
@@ -64,6 +66,7 @@ struct NpuOptions {
     size_t window_batch=0; // Windows per core/command chain; Torch opts in.
     bool forward_cache=false; // Torch opts in; native serving retains request-scoped storage.
     size_t cache_idle_ms=60000; // Idle execution/template expiry; 0 disables timed expiry.
+    size_t attention_prefix_bands=1; // 1: full width, 2..4: group long causal queries by visible end.
     size_t template_cache_bytes=64ull*1024*1024; // Forward-cache CPU recipe budget, <=512 entries.
 };
 // Strict integer overrides, read when constructing a scheduler. Unset keeps
@@ -100,6 +103,9 @@ struct NpuOptions {
 // TFLLM_NPU_CACHE_WRITEBACK_ASYNC: 0/1, default 0; 1 waits at the CPU consumer.
 // TFLLM_NPU_CACHE_WRITEBACK_RANGE: 0/1, default 0; requires ASYNC=1.
 // TFLLM_NPU_CACHE_WRITEBACK_CHECK: 0/1, default 0; requires cached ASYNC+RANGE.
+// TFLLM_NPU_WORKER_CPUS: four distinct Linux CPU IDs in ascending NPU pair order.
+// TFLLM_NPU_WORKER_RT_PRIORITY: 0 disables the FIFO request; 1..99 sets priority.
+// TFLLM_NPU_DIRECT_DISPATCH: 0/1, default 1.
 NpuOptions NpuOptionsFromEnvironment(NpuOptions options={});
 // Also useful for deployment planning without opening an NPU.
 uint64_t NpuMemoryBudget(uint64_t hugepage_bytes,double utilization);
@@ -114,10 +120,17 @@ public:
     void RunFp16Into(const Tensor&,Fp16InputView,Fp16OutputView) override;
     void RunFp32BridgeInto(const Tensor&,Fp32InputView,Fp32OutputView) override;
     void RunFp32Into(const Tensor&,Fp32InputView,Fp32OutputView) override;
+    // Explicit short-row W8A8 FC. Prepare preserves logical dimensions and
+    // owns packed weights. Run returns dequantized values before bias.
+    bool CanUseShortFc(size_t k,size_t n) const noexcept;
+    Tensor PrepareFc(const Tensor&);
+    void RunFcInto(const Tensor&,Fp16InputView,Fp32OutputView);
+    void RunFcFp16Into(const Tensor&,Fp16InputView,Fp16OutputView);
     size_t LinearTileRows(size_t k,size_t n) const override;
     bool SupportsQuantizedInput(size_t columns) const override;
     size_t VisionAttentionConcurrency() const override;
     void RunQuantizedInto(const Tensor&,const QuantizedInput&,Fp16OutputView) override;
+    bool TrySiluUp(const Tensor&,const QuantizedInput&,Fp16OutputView,uint16_t*) override;
     void RunQuantizedFp32Into(const Tensor&,const QuantizedInput&,Fp32OutputView) override;
     bool Healthy() const noexcept override;
     std::unique_ptr<LinearWorkspaceScope> BeginWorkspaceReuse() override;

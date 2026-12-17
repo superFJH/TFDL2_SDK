@@ -14,6 +14,21 @@ from .runtime import Engine, library_path
 from .server import make_server
 
 
+def configure_prefill(args):
+    # Measured on the 40-CPU 7140 with four isolated NPU pair workers.
+    # Leave concurrent serving, restricted cpusets and explicit limits alone.
+    if (args.backend != "npu" or args.command not in ("serve", "chat") or
+            (args.command == "serve" and args.max_num_seqs != 1) or
+            not hasattr(os, "sched_getaffinity") or os.cpu_count() != 40 or
+            os.uname().machine != "aarch64" or len(os.sched_getaffinity(0)) < 32):
+        return
+    os.environ.setdefault("TFLLM_CPU_THREADS", "16")
+    os.environ.setdefault("TFLLM_NPU_ATTENTION_SCORE_MIB", "8")
+    # Fused Down uses larger command images. Keep more reusable instances
+    # across HIGH windows within one prefill, without resizing any window.
+    os.environ.setdefault("TFLLM_NPU_WORKSPACE_CACHE_MIB", "2048")
+
+
 def npu_jit_cache_dir(cache_dir, manifest):
     cache = Path(cache_dir).expanduser().resolve()
     package = Path(manifest["package"]).resolve()
@@ -67,6 +82,8 @@ def main(profile_build=False):
     parser.add_argument("--tts-backbone-decode", choices=["npu", "cpu"], default="npu", help="Breeze backbone decode route; CPU retains GGUF weights while NPU handles prefill")
     parser.add_argument("--depth-quantization", choices=["preserve", "q4_0", "q8_0", "f16", "f32"], default="preserve", help="Breeze HF depth precision override; sensitive F32 tensors remain F32")
     parser.add_argument("--backbone-quantization", choices=["preserve", "q4_0", "q8_0", "f16", "f32"], default="preserve", help="Breeze HF backbone precision override; sensitive F32 tensors remain F32")
+    parser.add_argument("--tts-kv-cache-type", choices=["preserve", "fp16"], default="preserve",
+                        help="Breeze HF KV cache storage; existing GGUF uses its declared format")
     parser.add_argument("--language", help="Transcription language (e.g. zh, en, Chinese); omitted means auto detection")
     parser.add_argument("--response-format", choices=["text", "json", "verbose_json"], default="text")
     parser.add_argument("--max-audio-seconds", type=int, default=120, help="Maximum audio duration per request (1..120)")
@@ -142,6 +159,7 @@ def main(profile_build=False):
             raise RuntimeError(f"Install chat dependencies: {sys.executable} -m pip install 'jinja2>=3.1,<4'") from e
         bin_dir = Path(sys.argv[0]).resolve().parent
         library = library_path(bin_dir, profile_build)
+        configure_prefill(args)
         Engine.check(library, args.backend, profile_build)
         profile_options = {}
         if profile_build:

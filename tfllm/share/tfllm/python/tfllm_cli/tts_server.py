@@ -3,14 +3,20 @@ import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
+import itertools
 import tempfile
 import threading
+import time
 import wave
+from urllib.parse import urlsplit
+
+from .tts_web import ASSETS
 
 
 def make_server(engine, host, port, model, api_key=None, max_pending=64, defaults=None):
     slots = threading.BoundedSemaphore(max_pending)
     defaults = defaults or {}
+    request_ids = itertools.count(1)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -27,7 +33,19 @@ def make_server(engine, host, port, model, api_key=None, max_pending=64, default
             self.wfile.write(body)
 
         def do_GET(self):
-            if not self.authorized():
+            asset = ASSETS.get(urlsplit(self.path).path)
+            if asset:
+                mime, source = asset
+                body = source.encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', mime)
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+                self.end_headers()
+                self.wfile.write(body)
+            elif not self.authorized():
                 self.reply(401, {"error": "invalid API key"})
             elif self.path == "/health":
                 self.reply(200, {"status": "ok", "model": model, **engine.info})
@@ -37,6 +55,10 @@ def make_server(engine, host, port, model, api_key=None, max_pending=64, default
                 self.reply(404, {"error": "unknown route"})
 
         def do_POST(self):
+            received_at = time.perf_counter()
+            request_id = next(request_ids)
+            first_pcm_ms = None
+            stats = None
             started = False
             acquired = False
             try:
@@ -83,12 +105,15 @@ def make_server(engine, host, port, model, api_key=None, max_pending=64, default
                 engine.validate(request)
                 if fmt == "pcm":
                     def emit(chunk):
-                        nonlocal started
+                        nonlocal started, first_pcm_ms
                         if not started:
+                            first_pcm_ms = (time.perf_counter() - received_at) * 1000
                             self.send_response(200)
                             self.send_header("Content-Type", "application/octet-stream")
                             self.send_header("Transfer-Encoding", "chunked")
                             self.send_header("X-Audio-Sample-Rate", str(engine.info["sample_rate"]))
+                            self.send_header("X-TTS-Request-ID", str(request_id))
+                            self.send_header("X-TTS-First-PCM-Ms", f"{first_pcm_ms:.3f}")
                             self.end_headers()
                             started = True
                         self.wfile.write(f"{len(chunk):x}\r\n".encode()+chunk+b"\r\n")
@@ -125,5 +150,9 @@ def make_server(engine, host, port, model, api_key=None, max_pending=64, default
             finally:
                 if acquired:
                     slots.release()
+                    self.log_message("TTS_TIMING %s", json.dumps(dict(
+                        request_id=request_id, first_pcm_ms=first_pcm_ms,
+                        elapsed_ms=(time.perf_counter()-received_at)*1000,
+                        native_first_audio_ms=stats.get("first_audio_ms") if stats else None)))
 
     return ThreadingHTTPServer((host, port), Handler)

@@ -14,6 +14,18 @@ PyTorch 的 `NpuAttention` 也可直接调用相同融合后端（支持 causal/
 
 独立于 TFDL 图执行器的 LLM 运行时，接收 GGUF、生成 TFLLM 模型包，按真实长度分块 prefill，并与 llama.cpp 接力 decode。面向本地 0.1B–30B dense 模型；视觉支持 MoonViT、CLIP/SigLIP、InternVL、Pixtral、Qwen2/2.5/3-VL 的指定结构。patch 卷积用 Unfold + MatMul，复用整芯片 NPU 调度，不引入通用 Conv/Pool 图执行器。
 
+TFLLM 导入与运行默认保留各模型现有的激活和缓存精度。BF16、FP16 或 FP32 的调整按模型和路径验证，MoE 等对舍入敏感的路径保留其现有精度约定。见 [工程约束](AGENTS.md#中间激活精度)。
+
+### 已有模型的激活格式核对
+
+| 推理路径 | 实际中间激活 | 精度约定 |
+|---|---|---|
+| Breeze HF 导入 | GGML 普通图边使用 FP32，Transformer KV 默认 FP32，可显式导入为 FP16 | 见 [Breeze 导入精度](TTS.md#导入时的激活格式) |
+| Qwen3-VL 原生视觉和语言 prefill | PATCH、Q/K/V、残差、DeepStack 和层间隐藏状态用 FP16。算子内部以 FP32 归约，KV 缓存可以编码为 Q8_0 | 原生执行路径 |
+| Qwen3-VL llama.cpp decode | GGML 投影、归一化和残差图边含 FP32 | decode 权重量化与激活格式分别决定 |
+| Depth Anything V1/V2/V3 和 SAM | Torch 适配接管部分投影和注意力。已接管和原模型的路径均可传递 FP32 | 沿用各模型的 Torch dtype |
+| Qwen3-ASR 和 MiniCPM-V 4.7 原生编码 | 音频和视觉编码主路径用 FP16，MiniCPM 的 DeltaNet 跨步状态含 FP32 | 按子模型及算子确定 |
+
 ## 模型支持范围
 
 按 **GGUF architecture 和实际张量/超参数** 选择实现，不仅匹配文件名。导入时统计所有 GGUF 分片的张量元素，dense 总参数上限为 **30,000,000,000**；新增 `qwen35moe`（MiniCPM-V 4.7 35B-A3B）上限为 **40,000,000,000**，计入全部专家，而非每 token 激活参数量；超过对应上限在加载权重前拒绝。模型名中标称的“30B”若实际超过此数也会拒绝。
@@ -397,6 +409,20 @@ python3 TFLLM/tools/profile_viewer.py /path/to/tfllm_profile/run-xxxx --open
 
 需要独立桌面程序时，在 `TFLLM/tools/profile_viewer/desktop` 执行 `npm ci`，再用 `npm start` 开发运行或 `npm run dist` 打包。Electron 安装包内置 Python 后端，支持 macOS、Windows、Linux；详见 [桌面版与跨平台构建](tools/profile_viewer/desktop/README.md)。
 
+### 7140 文本与视觉 prefill 的内存和线程
+
+40 个逻辑 CPU 的 Linux AArch64 机器上，进程的亲和性至少允许使用 32 个 CPU 时，NPU 模式的 `tfllm chat` 和 `tfllm serve --max-num-seqs 1` 默认用 16 个 CPU 行处理线程，每个 Attention 分数槽预算 8 MiB。显式环境变量优先。多并发服务和通用 C++ 接口保留原配置。`--threads` 仍控制 decode。可用以下设置对照之前的线程和分配策略，启动日志 `NPU_ATTENTION` 会打印生效值。
+
+```bash
+TFLLM_CPU_THREADS=8 TFLLM_NPU_ATTENTION_SCORE_MIB=4 \
+TFLLM_CPU_ACTIVATION_POOL_MIB=0 TFLLM_NPU_ATTENTION_PREFIX_BANDS=1 \
+tfllm serve MODEL --backend npu --max-num-seqs 1
+```
+
+- `TFLLM_CPU_ACTIVATION_POOL_MIB` 取 0 到 256，默认 128，0 关闭。语言 FP16 前向和 Qwen3-VL、Dense 视觉编码在调用线程上复用已归还的普通 CPU FP16 存储。每次调用最多保留 24 块、每块至少 256 KiB，按容量精确匹配，退出时释放。上限只约束闲置缓存。并发请求各有自己的预算，活跃张量、KV 和进程分配器的驻留页另计。
+- NPU 的 A、C 和 scratch 仍按 B 所在的 4 GiB HIGH 窗口申请。私有动态 B 和激活在同一设备工作区分配。已有 B 的窗口不匹配会在绑定命令前报错。CPU 池没有 DMA 地址，也不会把上一个 HIGH 的激活地址带给下一层。Qwen3-VL 的 Q、K 在交错投影行内直接做 RoPE，V 保持原值，后续按行跨度读取。
+- 实验开关 `TFLLM_NPU_ATTENTION_PREFIX_BANDS` 取 1 到 4，默认 1 表示全宽。建议先对照 2。仅对原生语言 FP16、INT32 分数、物理 key 数至少 2048、每个 KV 头至少 1024 个查询行的合适形状生效。按可见区间右端分组，宽度向上对齐 64，使用完整 V 量化后的码值和尺度。每组独立申请并归还工作区。更多分组会增加 KV 搬运和调度次数。双向视觉 Attention 不走该分组。
+
 ### 独立的 prefill 优化路径
 
 公共接口保留 `RunFp16`；新增同步借用视图 `RunFp16Into`（行 stride、可选窗口行索引）、`QuantizedInput` 生产器和 `RunQuantizedInto`。CPU/第三方后端默认使用兼容路径；NPU 后端在 UINT8 执行空间补 K/M，INT32 反量化直接写有效 N 列和最终目标 stride。量化只扫描逻辑 K，填充值为零点 128；超长 K 继续在 FP32 中累加并最终缩窄一次。
@@ -413,9 +439,31 @@ python3 TFLLM/tools/profile_viewer.py /path/to/tfllm_profile/run-xxxx --open
 
 视觉融合仍把概率缩窄到 FP16（在寄存器中完成）后再量化，保持原 `Softmax → QuantizeRow` 的字节与 scale。支持并发的 NPU 后端默认最多两个 head 在途，进程内共用两个持久调度线程；这些线程独立于 CPU kernel 线程池，避免在 CPU pool 内等待 NPU。每个请求最多提交两个 head，按 FIFO 补充；底层继续以 pair 为调度单位。失败会等待所有已接受任务结束后再释放借用的输入/输出。Qwen3-VL 和其他 dense ViT 使用同一视觉 Attention 路径，预处理和各模型结构仍留在各自编码器中。
 
-gate/up 的量化快照只在当前执行期间有效。若复用同一形状、同一高位窗口的执行槽，up 可直接复用 A；跨窗口或槽位则复制量化字节。任何普通输入写入都会使该缓存失效。没有引入额外静态权重副本，也没有把 gate/up/down 全部合成一个不可拆的执行分支；down 的整行 scale 归约和 FP16 边界仍单独执行。
+#### 40T 语言模型的门控 FFN
 
-新增 profile 事件：`shared_input_quantize`、`input_quantized_write`（`cache_hit=1` 时省掉再次写 A）、`vision_kv_gather`、`vision_qk`、`vision_softmax_quantize`、`vision_av_quantized`；通用后端使用 `vision_softmax_fp16` / `vision_av_fp16`。`ffn` 和 `vision_head` span 标识执行路径。head/worker 时长允许重叠，报告的 unassigned wall time 按算子区间并集计算。
+语言 prefill 在稠密、非混合模型上将 RMSNorm 与在线量化合并。每个最多 1024 行的块里，Q/K/V 共用一份输入码和尺度，Gate/Up 共用另一份。第一次写设备输入时，CPU 按原 FP32 顺序归约，按原顺序乘权重后舍入至 FP16，并同步取整行绝对值最大值。非零行的尺度为峰值除以 127，零行为 1，零点仍为 128。每个工作线程只需一行 FP16 临时空间。Down 继续使用原有整行尺度，三个 FFN 投影均保留 INT32 写回。已移除 `TFLLM_FFN_BYTES` 实验路径。
+
+A、B、C 始终使用当前权重的 4 GiB 窗口。静态 XW 只有再次取到保留原输入和尺度的同一个执行实例，且不可变输入快照和有效行列数都相同，才能省去一次写入。变更窗口时从 CPU 快照写入目标实例。详见[在线量化验证及开关](../output/tfllm-online-quant-20261217/README.md)。
+
+| 启动变量 | 默认值 | 行为 |
+| --- | --- | --- |
+| `TFLLM_PREFILL_NORM_QUANT` | `1` | 至少 128 行、隐藏宽度至少 1024、后端支持该输入宽度的预量化、归一化权重为 FP32 时启用。MoE、混合模型和显式 Linear 自动调优保留原路径。设为 `0` 恢复独立归一化与 Q/K/V 分别量化。 |
+| `TFLLM_NPU_INPUT_REUSE` | `1` | 允许同一静态 XW 工作区复用已写入的不可变输入及其行尺度。命中记录 `input_quantized_reuse`。设为 `0` 强制每次写入。 |
+| `TFLLM_FFN_GATE_LUT` | `1` | ARM NEON 的融合 Gate 量化路径对宽度至少 1024 且为 8 的倍数的行，按 FP16 位模式查询 FP32 SiLU 或 tanh 近似 GELU。每种函数按需建立 256 KiB 只读表。乘 Up 后只舍入一次到 FP16。`0` 恢复原算术路径，`TFLLM_CPU_ACTIVATION_LUT=0` 也会关闭这项查表。 |
+| `TFLLM_FFN_PIPELINE` | `0` | 默认将量化结果直接写入 Down 的输入区。实验值 `1` 允许语言模型稠密门控 FFN 在剩余至少 1536 行时配对两个最多 1024 行的块，将激活量化和 NPU 投影重叠。 |
+| `TFLLM_FFN_FUSED_UP` | `1` | 在 40T 的 XW 路径上，读取 Up 的 INT32 输出时同步完成反量化、SiLU(Gate) 乘 Up 和分片峰值统计。设为 `0` 可恢复独立 Up 缓冲和旧的门控路径。 |
+
+融合要求 Up 无偏置、权重静态、K 和 N 都是 64 的倍数且不超过 16384，中间宽度至少 1024。只在原本可将 SiLU 乘积按整行量化写入 Down 的路径启用。已启用配对流水线的请求、转置布局、需要先舍入激活的路径以及不满足并行粒度的短块沿用原实现。更新时一起重编 TFLLM 及使用 C++ `Linear` 接口的调用方，新增了可选虚函数 `TrySiluUp`。
+
+Gate 保存原有 FP16 值。每个 Up 分片在完成 NPU 写回后，由 CPU 按行尺度和逐通道权重尺度反量化，保留 Up 的 FP16 舍入。FP32 SiLU 与 Up 相乘后舍入至 FP16，覆盖 Gate 的对应区域。所有分片结束后，每个 token 只选一个峰值，按原算法量化到 Down 自己的工作区。M=1024、中间宽度 12288 或 14336 时，分别少用 24 或 28 MiB 的主机 Up 临时张量。无需同时持有两份 NPU INT32 输出，也不改变 HIGH 寄存器管理。
+
+融合时 profile 的 `cpu_cache_dequant` 包含 Up 分片的门控计算，`silu_up_quantize` 记录向 Down 写入量化结果的行任务。应比较 `gated_ffn` 的完整耗时，单看旧的 `gate_quantize` 会漏计迁移后的工作。
+
+流水线只对支持预量化输入、乘 Up 后舍入且中间宽度为 1024～16384 并可被 4 整除、输出宽度不超过 16384 的路径生效。先算第 0 块 Gate 和 Up，执行第 1 块 Gate 时量化第 0 块，再算第 1 块 Up，执行第 0 块 Down 时量化第 1 块，最后执行第 1 块 Down。所有 NPU 投影依次提交。CPU 任务使用已有线程池，任一任务报错都会等待已提交的同组任务退出。短尾块保持原顺序。MoE、视觉编码器和 decode 不使用这套配对调度。
+
+开启流水线时新增一个 FP16 Gate 块和两个 UINT8 快照，另有 2048 个 FP32 scale。中间宽度 12288 时合计约 48 MiB 加 8 KiB，14336 时约 56 MiB 加 8 KiB，两种规模在 7140 上均以默认的直接写入更快。仅在主机端保存这些数据，静态权重保持单份。对照上一版时可同时设置 `TFLLM_FFN_PIPELINE=0 TFLLM_FFN_GATE_LUT=0`。本次扩展了 C++ `QuantizedInput`，更新时请一起重新构建 TFLLM 与使用该结构的调用方。
+
+在 profile 中用 `gated_ffn` 统计 FFN 总墙钟时间。用 `gate_quantize` 的时间区间并集与 `npu_execute` 区间并集求交，可得到实际重叠时间。`ffn_overlap_quantize` 包含 CPU 线程唤醒、计算和等待。`shared_input_quantize` 记录共享输入的量化，`input_quantized_write` 记录各次写入。视觉 profile 还提供 `vision_kv_gather`、`vision_qk`、`vision_softmax_quantize`、`vision_av_quantized`，通用后端使用 `vision_softmax_fp16` 和 `vision_av_fp16`。跨线程事件耗时有重叠，直接相加会重复计时。
 
 此版新增 SDK `tfaccRebindGemmBDescriptor`，只读 A/B/C 的地址元数据，不改变共享 `MmapBuf` 的临时 offset。**SDK 和 TFLLM 必须一起重新编译安装**。描述符仍只允许在自身不执行时更新；分配/回收继续排斥执行与重绑定。
 
@@ -489,7 +537,7 @@ ACK/配置调用，区分运行时互斥锁等待与硬件控制阶段。两者�
 新增 `tfllm-npu-address-test` 可在无硬件环境验证映射回滚、并发 HIGH 更新及所有权
 检查，安装到 `tfllm/test/`；真实跨进程互斥和 cache 行为仍由板端测试验证。
 
-pair cache 控制默认使用两核并行请求：prepare 先向两核发出 type=7 invalidate，
+外部全量同步路径的 pair cache 控制默认使用两核并行请求。prepare 先向两核发出 type=7 invalidate，
 等待两核 ACK 后配置、开启 cache；release 先向两核发出 type=6 clean/invalidate，
 等待两核 ACK 后配置、关闭 cache，再释放原有进程锁。两核的配置写入一起完成并
 分别读回确认。整个过程只锁本 pair，任务调度粒度和完成后立即归还 NPU 的行为不变。
@@ -530,9 +578,10 @@ cached 启动日志标记 `prepare_wait=command_syncall` 或 `prepare_wait=cpu_a
 在 CPU 读取前完成输出发布。`TFLLM_NPU_CACHE_IN_COMMAND=0` 恢复统一的外部 cache 维护。
 
 静态权重的 INT32 Linear 单独使用 `TFLLM_NPU_LINEAR_CACHE_POLICY=auto`（默认）：
-当平均每个计算核的 INT32 输出达到 1.5 MiB 时，生成 KeepResident 命令，计算完成后
+普通投影平均每个计算核的 INT32 输出达到 1.5 MiB 时，生成 KeepResident 命令，计算完成后
 在持有 pair 锁期间统一写回，等待完成再释放、反量化；小矩阵沿用命令内发布。
-这样避免大输出被命令内多次回写。NPU cache、输入失效和权重锁继续使用，
+适配的八核融合 Down 只发布最终结果，默认仍在命令内写回，详见 [NPU Cache 管理](NPU_COMMAND_CACHE.md)。
+NPU cache、输入失效和权重锁继续使用，
 量化参数、INT32 累加及 FP16/FP32 输出精度均不变。
 融合 attention（含 FAST）的 QK/softmax/PV 流水线和 Conv 仍使用原策略。
 
@@ -717,7 +766,7 @@ TFLLM 以整颗芯片为单位管理 NPU。`CreateNpuPrefill()`、`CreateNpuLine
 
 原生 NPU FP16 attention 默认走专用路径：四个 pair 分别处理独立 query 行段，各自执行两核 Grid 的 QK→融合后处理→AV。一个有界任务默认最多处理四个 tile，期间保留 pair 租约，每次 CPU/NPU 数据交接仍完整 clean/invalidate；两个 slot 支持 CPU/NPU 重叠。K/V 和执行实例只在当前 head 内复用，返回前归还物理缓冲。以下逐 GEMM 的租约/后处理说明适用于普通 Linear 和通用 attention 回退路径；具体新行为及板端验收见 [AttentionTest](ATTENTION_TEST.md)。
 
-原生 FP16 任务边界是一次 `Linear::RunFp16`：投影/FFN/LM head，或者一个 QK/AV tile。内部超长 K/N 分块依次提交底层 MatMul，每个 MatMul 的 Grid 分块组成一个调度任务组。计划查找和输入量化不持驱动锁；需要新编译时临时取得整芯片进程锁。已有命令的执行只取得完整 pair，执行 launch/poll 后默认完成两核全量同步写回、关闭 cache 并解锁，再进入反量化。开启异步写回时，ACK 等待、关闭 cache 和解锁移到反量化首次读输出之前。CPU cache 维护和数值转换在解锁后完成，只读写该任务自己的内存。命令/工作区及编译缓存保留到淘汰或销毁，计划回收也纳入下述芯片协调。几何尺寸过小时可能只有一个 core 执行命令，执行期间仍取得完整 pair，保护共享高位地址寄存器。
+原生 FP16 任务边界是一次 `Linear::RunFp16`：投影/FFN/LM head，或者一个 QK/AV tile。内部超长 K/N 分块依次提交底层 MatMul，每个 MatMul 的 Grid 分块组成一个调度任务组。计划查找和输入量化不持驱动锁；需要新编译时临时取得整芯片进程锁。已有命令的执行只取得完整 pair，执行 launch/poll，按该任务的策略完成命令内范围写回或外部写回、关闭 cache 并解锁，再进入反量化。开启异步写回时，ACK 等待、关闭 cache 和解锁移到反量化首次读输出之前。CPU cache 维护和数值转换在解锁后完成，只读写该任务自己的内存。命令/工作区及编译缓存保留到淘汰或销毁，计划回收也纳入下述芯片协调。几何尺寸过小时可能只有一个 core 执行命令，执行期间仍取得完整 pair，保护共享高位地址寄存器。
 
 同进程、同芯片的原生 NPU 引擎共用 JIT/执行协调锁：编译、计划淘汰和析构使用独占锁，取得 pair 到完成缓存清理使用共享锁。已有计划的四组计算仍可并行，CPU 量化/反量化不占此锁。HugePage 启动预留和 SDK 命令编译还会临时取得四个 pair 的驱动进程锁，因为底层物理分配会对整颗芯片发出范围失效。固定池中的普通操作数分配只做用户态子分配；它不再触发物理池增长。外部 TFDL 若自行在未持锁时调用会影响整芯片的分配接口，仍需它或驱动侧协调，这不在 TFLLM 调度器控制范围内。
 
@@ -753,12 +802,21 @@ auto stats = pool.scheduler->Stats();
 - `MatMulSplitPolicy::Grid` 与 TFDL `BuildMatMulGridSplit` 使用同一策略：尽量使用 8 个核，完全对齐时优先纯列切分，否则搜索行列组合。过小形状按对齐约束减少实际分块。
 - 逻辑分块按每两个 shard 组成一个 pair task；同一任务在任意 pair 执行时使用对应的 16/8 MAU 描述符。单请求最多 4 个 pair；两个就绪请求各 2 个；三个为 2/1/1；四个各 1 个。更多请求轮流等待，不抢占已经启动的命令。按当前就绪 GEMM 分组分配，CPU 算子期间不会为该会话保留空闲 NPU。
 - `SessionExecutorOptions::threads/max_pending` 默认 4/64；同一 Session 的请求仍按提交顺序执行。每个引擎同时最多保留 4 个独立执行实例，额外调用等待；`queue_capacity` 限制排队 pair task 数，默认 64。任务组原子入队；出错后仍等待组内所有兄弟任务返回，再释放输入/输出引用。
-- 每个静态权重块只量化、上传一份完整 `[K][N]`，在全部行数和会话间共享。Grid 随 M 改变；B 的偏移为 `firstColumn`，行步长为完整 N，不复制分列权重。同一补齐 M/K/N 只缓存一份 CPU 编译模板，其中包含各 shard 的大核/小核版本；不同权重、HIGH 窗口与并发请求复用该模板。
+- 每个静态权重块只量化、上传一份完整 `[K][N]`，在全部行数和会话间共享。Grid 随 M 改变；B 的偏移为 `firstColumn`，普通 XW 行距为 N，特定 FFN 使用下文列出的额外行距。分列不复制权重。同一补齐 M/K/N 只缓存一份 CPU 编译模板，其中包含各 shard 的大核/小核版本；不同权重、HIGH 窗口与并发请求复用该模板。
 - 每次 GEMM 从目标 HIGH 的运行分区申请独立 A/C、LUT、scratch 和临时 K/V，复制模板并按预先收集的重定位表修改地址。每个执行实例都有独立命令缓冲，绑定 B 不会改写 A 正在执行的命令。NPU 写回和 CPU 反量化全部结束后，运行内存立即归还子分配池；空闲模板不保留 NPU 激活或 K/V 工作区。持久 KV 保留在 llama/CPU；准备好的量化 K/V 主存快照在每次执行前拷入运行分区。
 - NPU 视觉 Attention 按后端工作集选行块：最多 1024 行，补齐后的单个 QK score 矩阵最多 1048576 个元素（总 INT32 4 MiB，均分八核时每核 512 KiB）。1024-key、16-head 的一层从 128 次 QK/AV MatMul 降为 32 次；较大图像继续分块，每行仍使用完整可见 K/V。CPU/reference 默认维持原来最多 256 行。每个 MatMul 仍拆成 pair task，任务完成后释放进程锁，其他会话可继续调度，不持锁跨整个 head 或层。
-- 引擎启动预留 HugePage，以及 direct command 缓存需要扩容时，临时取得整芯片进程锁；完成后释放。CPU 编译模板、固定池子分配、命令缓存命中时的绑定/归还可与其他 pair 执行并行。命令缓存按需增长，每池最多 256 MiB；独立缓冲归还后复用，不随历史形状无限增长。
+- 引擎启动预留 HugePage，以及 direct command 缓存需要扩容时，临时取得整芯片进程锁；完成后释放。CPU 编译模板、固定池子分配、命令缓存命中时的绑定/归还可与其他 pair 执行并行。命令缓存按需增长，每池默认最多 2 GiB；独立缓冲归还后复用，不随历史形状无限增长。
 - 已绑定任务只取得其执行 pair 的锁，完成 writeback/关闭缓存后立即归还。闲置、CPU decode 不持驱动锁。外部占用重试到 `lock_timeout_ms`（默认 30000）。真正的物理扩容与执行由同进程 chip gate 隔开；执行/缓存准备/写回失败后保留相关实例、物理内存与未释放的锁，将整个 chip 标记不可用，不自动重放。Session 的块级 KV 回滚规则保留。
-- `worker_cpus` 可指定四个 pair worker 的 Linux CPU；`SessionExecutorOptions::cpus` 指定会话线程 CPU。`Stats().logical_completed` 为逻辑 Linear 数；`workers[].completed` 为 pair task 数。执行/等待均是主机墙钟，不是硬件 busy counter。
+- `worker_cpus` 或 `TFLLM_NPU_WORKER_CPUS` 按物理核对从低到高指定四个不同的 Linux CPU。绑核后默认给四个 worker 请求 `SCHED_FIFO` 优先级 5，`TFLLM_NPU_WORKER_RT_PRIORITY` 可指定 `0..99`，设为 0 时沿用线程继承的策略。启动日志 `NPU_SCHEDULER` 显示 CPU、实际启用的 FIFO 优先级及失败 errno。权限不足时按继承的策略继续运行。部署时为这四个 worker 预留 CPU，避免轮询占用会话线程的 CPU。
+- 同时只有一项在途执行、四对都在线且空闲、当前算子有四份分片时，调度器按分片的大小核偏好给每个 worker 分一份并定向唤醒。有竞争或偏好无法一一匹配时走共享队列。用 `TFLLM_NPU_DIRECT_DISPATCH=0` 可对照共享队列路径。`Stats().direct_groups` 为定向分派次数，`Stats().logical_completed` 为逻辑 Linear 数，`workers[].completed` 为 pair task 数。执行与等待按主机墙钟计时。
+
+12.65 的四个核对按 `0–1, 2–3, 4–5, 6–7` 对应到下面这组 CPU。启动服务时可使用同样的环境变量，并将下例的 CPU 亲和性前缀加到原启动命令上，为其他服务线程排除这四个 CPU。
+
+```bash
+export TFLLM_NPU_WORKER_CPUS=0,8,4,39
+export TFLLM_NPU_WORKER_RT_PRIORITY=5
+taskset -c 1-3,5-7,9-38 tfllm serve ...
+```
 
 ### 启动内存预算
 
@@ -766,7 +824,7 @@ auto stats = pool.scheduler->Stats();
 
 通过新的 SDK 私有池 API 一次预留，在多个 4 GiB 地址窗口中管理；25 GiB 连续地址空间通常对应 7 个窗口。TFDL 原有可扩容 arena 不受影响，也不能分配这块 TFLLM 私有池。模型初始化检查非 KV 权重/workspace 下限，实际 NPU 分配按对齐字节计费。每个 HIGH 窗口的高地址端保留运行区，其余低地址空间放静态权重；当前默认运行区 1 GiB、权重区 3 GiB，严格按实际预留段裁剪，两区不能互相借用。静态权重驻留，运行数据在请求/编码作用域结束后归还。空闲模板可按 CPU 模板数量上限淘汰。
 
-普通投影、FFN 和 projector 默认在单次 prefill 请求（含分块）或图片/音频编码内复用执行工作区。同形状、同 HIGH 的静态层更新权重绑定和输入/尺度后沿用 A/C、scratch 和命令；不同请求线程各自持有私有实例。音频 Conv 的同一权重与几何也跨分块复用私有实例，稳定地址下只更新量化参数与 bias，详见 [ASR.md](ASR.md)。`TFLLM_NPU_WORKSPACE_REUSE=0` 可关闭；`TFLLM_NPU_WORKSPACE_CACHE_MIB` 默认 `1024`，范围 `1..4096`，限制每作用域的空闲 GEMM/Conv 工作区＋命令字节，最多 32 个实例，按需保留。命令连续空间不足时先在固定预算和 256 MiB 上限内增长，增长失败再回收空闲实例；其他容量不足仍先回收。请求结束归还该作用域的全部操作数和命令租用，底层命令池容量保留供后续请求使用；不会预先分配缓存预算。JIT 模板仍可跨请求缓存。实现、profile 阶段和验收见 [NPU_RUNTIME_SLOTS.md](NPU_RUNTIME_SLOTS.md)。
+普通投影、FFN 和 projector 默认在单次 prefill 请求（含分块）或图片/音频编码内复用执行工作区。同形状、同 HIGH 的静态层更新权重绑定和输入/尺度后沿用 A/C、scratch 和命令；不同请求线程各自持有私有实例。音频 Conv 的同一权重与几何也跨分块复用私有实例，稳定地址下只更新量化参数与 bias，详见 [ASR.md](ASR.md)。`TFLLM_NPU_WORKSPACE_REUSE=0` 可关闭；`TFLLM_NPU_WORKSPACE_CACHE_MIB` 在下述单序列 CLI 配置中默认 `2048`，其他原生场景默认 `1024`，范围 `1..4096`，限制每作用域的空闲 GEMM/Conv 工作区＋命令字节，最多 32 个实例，按需保留。命令连续空间不足时先在固定预算和命令池上限内增长，增长失败再回收空闲实例；其他容量不足仍先回收。请求结束归还该作用域的全部操作数和命令租用，底层命令池容量保留供后续请求使用；不会预先分配缓存预算。JIT 模板仍可跨请求缓存。实现、profile 阶段和验收见 [NPU_RUNTIME_SLOTS.md](NPU_RUNTIME_SLOTS.md)。
 
 1 GiB 是注册页和预算取整的单位，`TF_MODEL_POOL_ALLOC` 返回的连续段可以更小。驱动在窗口低地址零处保留 1 MiB，IOVA 也可能跨窗口；预留按实际返回字节累计，在窗口剩余不足 1 GiB 时缩小申请，直到凑齐预算。不能要求每段恰好 1 GiB，否则连续 32 GiB 的八个窗口可能最多只收集到 24 GiB。`--gpu-memory-utilization 1` 也可能因保护区或已有占用而失败；不会降低实际预算来假装成功。
 
@@ -791,7 +849,28 @@ export TFLLM_NPU_RUNTIME_MIB=512
 
 静态权重按一次 K×N 分配及 16 KiB 对齐计算，不均匀 Grid 和新 M 不增加权重副本。一次 GEMM 的所有操作数与内部 LUT/scratch 必须在同一 HIGH，运行槽选择静态 B 所在窗口；动态 K/V 从有空闲容量的运行区申请。某窗口暂时不足时，在生成命令之前回滚部分租用，再等待在途任务归还；没有在用实例仍放不下时明确报错。全池预算、分区容量和最大连续段都需要满足，不依靠把权重挤入运行区解决。
 
-命令队列受硬件 direct-fetch 限制，仍使用 reserved-DDR，独立于上述操作数布局。池内命令缓冲按 16 KiB 对齐复用，物理缓存默认每次至少增长 4 MiB、总计最多 256 MiB，整个缓存容量计入同一非 KV 预算。空闲时运行区租用归零；整池 `used_bytes` 仍包含静态权重与匿名 direct 命令池的物理预留量。持久 KV 仍由 llama/CPU 分配；该预算不限制持久 KV 或全部进程内存。
+命令队列受硬件 direct-fetch 限制，仍使用 reserved-DDR，独立于上述操作数布局。池内命令缓冲按 16 KiB 对齐复用，物理缓存每次至少增长 4 MiB，每池默认上限为 2 GiB。可在创建引擎前设置 `TFLLM_NPU_COMMAND_MIB=4..4096`，实际容量受 reserved-DDR 可分配空间和模型非 KV 预算约束。空闲时运行区租用归零；整池 `used_bytes` 仍包含静态权重与匿名 direct 命令池的物理预留量。持久 KV 仍由 llama/CPU 分配；该预算不限制持久 KV 或全部进程内存。
+
+#### 40T 上的 FFN GEMM
+
+重编 NPU40T SDK 和 TFLLM 后，下面四项默认开启。环境变量在启动前设置，改动后需重启进程。保持默认值不需要设置任何变量。
+
+| 开关 | 默认行为 | 设为 0 时 |
+|---|---|---|
+| `TFACC_GEMM_I32_EXTERNAL_ADDRESS` | 在满足条件的单 batch、strided B、连续输出、KeepResident GEMM 中，多个 MAU 计算块共用一条外部地址写出命令。队列按每块一条计算命令计数 | 回到逐块旁路写出，Gate/Up 也回到原分片 |
+| `TFLLM_NPU_FFN_GEMM` | 针对 8 核静态 XW 使用加长行距和按核分片。需要关闭 Linear 自动调优 | 使用原有稠密权重布局，同时退出依赖该布局的 Down 融合 |
+| `TFACC_GEMM_I32_FUSED_K` | Down 的后续 K 分段由 MAU 直送 Eltwise，保留一份 INT32 累加结果 | 使用两份 INT32 临时区和独立的加法命令，保留加长行距和 Gate/Up 优化 |
+| `TFACC_GEMM_I32_ACCUMULATE_C` | 对齐后 896 到 1024 行且满足条件的融合 Down 直接用独占的输出 C 保存 INT32 部分和 | 保留融合，使用一份独立临时区，最后一段写 C |
+
+启动日志出现 `NPU_FFN_GEMM gate_up_padding=128 down_padding=384 direct_slots=1 fused_k=1 accumulate_c=1` 表示 SDK 和后端已启用相应能力。每个矩阵仍按形状及缓存策略选择。旧 SDK 未声明能力时会保留原分片和独立累加。需查看具体命令时，使用空 JIT 目录，设置 `TFLLM_NPU_TRACE_SPLIT=1 TFACC_COMMAND_TRACE=1`，检查 `NPU_GEMM_SPLIT`、`NPU40T long-K` 和 `NPU40T accumulate-C`。数值抽检使用 `TFLLM_NPU_VERIFY_OUTPUTS=1`，计时前关闭。
+
+**Gate/Up** 的 K×N 为 4096×12288 或 4096×14336，B 行距为 N+128 字节。自动调度、实际使用 8 核、对齐后的 M 在 768 到 1024 行且支持外部地址写出时，4 个大核各 2048 列，4 个小核各 1024 或 1536 列。其他行数及命令内写回沿用普通分片。
+
+**Down** 的 K×N 为 12288×4096 或 14336×4096，B 行距为 4480 字节。自动调度、K 块为 4096、每个核分到 512 列、M 对齐到 16 且不超过 1024 时，可融合长 K 累加。默认使用命令内写回，显式 `TFLLM_NPU_LINEAR_CACHE_POLICY` 优先。当对齐后的 M 至少为 896，且单段输出独占、连续、零偏移并与累加区跨度相同时，命令内写回路径第一段初始化 C，后续段原位读加写，最后只发布一次。其他融合路径继续用独立临时区。每段保留独立 LUT、偏置处理和同步。K 块改为 2048 或形状不匹配时走原分段路径。
+
+**单请求工作区**。在 40 个逻辑 CPU 的 AArch64 主机上，可用 CPU 至少 32 个时，NPU `chat` 和 `serve --max-num-seqs 1` 默认设置 `TFLLM_NPU_WORKSPACE_CACHE_MIB=2048`。这是同一请求内跨 HIGH 的空闲操作数和命令总量上限。内存按需申请，保留原有的 32 个实例限制和压力回收。它不会把单个 HIGH 的运行分区扩大到 2 GiB，也没有开启跨请求缓存。显式环境变量优先，设为 `1024` 可以恢复原上限。
+
+每个矩阵只常驻一份 B，按物理行距预留空间。运行区继续绑定权重的 4 GiB HIGH，动态 KV 和 WXT 保持原布局。加长行距使 Qwen3-VL-8B 和 Llama-3.1-8B 静态占用分别增加约 198 和 200 MiB。若某个权重窗口放不下，先用 `TFLLM_NPU_FFN_GEMM=0` 重启。1024 行 Down 每个 512 列分片的独立累加区在未融合、融合、融合并复用 C 时分别为 4、2、0 MiB。输出 C 的 2 MiB、其他工作区以及静态权重另计。
 
 Session 初始化转换、打包并上传静态矩阵；`Prepare(1024)` 不预编译 1024 行命令。首个 M/K/N 编译不可变 CPU 配方，包含命令图像、相对布局和地址补丁。每次执行先租用一块完整操作数工作区与一块独立 direct 命令区，再把命令直接写入最终缓冲并修正 A/B/C/HIGH。内部 LUT/scratch 和输入输出只是偏移视图，不逐项分配，不克隆 `MatMulHelper`。全部 pair 写回和 CPU 读取完成后归还两块空间。
 

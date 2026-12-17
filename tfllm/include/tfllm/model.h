@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace tfllm {
@@ -56,11 +57,26 @@ struct Tensor {
     std::shared_ptr<const void> owner;
     std::shared_ptr<const TensorPreparation> preparation;
     void Validate() const;
+    bool HasValidatedStaticScales() const;
     size_t Count() const;
     float At(size_t index) const;
     float Scale(size_t row) const;
     static Tensor Float(std::vector<uint32_t> shape, const std::vector<float>& values);
     static Tensor Half(std::vector<uint32_t> shape, std::vector<uint16_t> values);
+    template<class Allocator>
+    static Tensor Half(std::vector<uint32_t> shape,std::vector<uint16_t,Allocator> values) {
+        auto storage=std::make_shared<std::vector<uint16_t,Allocator>>(std::move(values));
+        Tensor t;
+        t.encoding=Encoding::F16;
+        t.shape=std::move(shape);
+        t.owner=storage;
+        t.data=reinterpret_cast<const uint8_t*>(storage->data());
+        t.bytes=storage->size()*sizeof(uint16_t);
+        t.Validate();
+        return t;
+    }
+    // Takes ownership of packed weights and validates their immutable scales once.
+    static Tensor StaticU8(std::vector<uint32_t> shape, std::vector<uint8_t> values, std::vector<float> scales);
 };
 struct Program;
 class Model {

@@ -26,6 +26,8 @@ struct Fp16OutputView {
     }
     uint16_t* Row(size_t r) const {return data+(indices ? indices[r]:r)*stride;}
 };
+// FP32 views serve interfaces and operator workspaces that require FP32.
+// Keep the activation precision expected by the producer and consumer.
 struct Fp32InputView {
     const float* data=nullptr;
     size_t rows=0,columns=0,stride=0;
@@ -49,9 +51,13 @@ struct QuantizedInput {
     size_t rows=0,columns=0;
     std::function<void(size_t,size_t,uint8_t*,size_t,float*)> write;
     // Optional identity of an IMMUTABLE snapshot. Borrowed/mutable producers
-    // leave this empty. Backends may use it to identify shared CPU preparation;
-    // the NPU runtime slot still receives a copy on every execution.
+    // leave this empty. One identity denotes exactly one view of codes and
+    // scales. A backend may skip write only while it owns that unchanged input.
     std::shared_ptr<const void> identity={};
+    // Optional borrowed CPU work independent of this projection. A backend
+    // may call it on the submitting thread while waiting for GEMM, never on
+    // a worker. Callers must tolerate zero or multiple calls (N tiling).
+    const std::function<void()>* during_execution=nullptr;
 };
 // One KV head, with all its query/GQA rows expressed as indexed views. The
 // callback returns [first, end) visible keys for a logical query row. A backend
@@ -78,6 +84,9 @@ struct AttentionMask {
     const float* output_bias=nullptr;
     // -1 inherits backend options; 0 selects I32; 8..16 selects native U8 QK.
     int qk_shift_override=-1;
+    // Native language attention permits regrouping rows by visible key end.
+    // Vision and external callers keep their original execution order.
+    bool allow_key_prefix=false;
 };
 // Snapshot shared by projections with the same input. Does not own NPU memory.
 QuantizedInput QuantizeInput(Fp16InputView);

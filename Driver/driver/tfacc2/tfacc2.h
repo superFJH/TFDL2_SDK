@@ -20,9 +20,10 @@
 #include <linux/platform_device.h>
 #include <linux/acpi.h>
 #include <linux/version.h>
+#include <linux/wait.h>
 //#include <asm/outercache.h>
 
-#define DRIVER_VERSION          "0.9.0"
+#define DRIVER_VERSION          "0.9.1"
 #ifdef CONFIG_ACPI
 #define MODNAME                 "tfacc2_ACPI"
 #else
@@ -192,6 +193,15 @@ struct kbuf {
     bool is_model_pool;
 };
 
+/* Protected by app_mutex. An idle pair can still cache an old DMA address. */
+struct tf_cache_pair {
+    pid_t cached_tgid; /* -1 empty, 0 mixed/unknown, >0 one possible owner */
+    bool retired;
+    bool servicing;
+    bool faulted;
+    wait_queue_head_t idle;
+};
+
 ////@brief device
 struct tf_device {
     spinlock_t lock;
@@ -232,6 +242,7 @@ struct tf_device {
     int holdTFACCPid[MAX_TFACC_CNT];
     /// 每个TFACC目前被哪个TGID占用
     int holdTFACCTgid[MAX_TFACC_CNT];
+    struct tf_cache_pair cache_pair[MAX_TFACC_CNT / 2];
 };
 
 struct tf_buf_io_param{

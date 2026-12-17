@@ -110,6 +110,7 @@ def _library(path):
         lib.tfllm_torch_memory_stats.restype = C.c_int
         lib.tfllm_torch_memory_stats.argtypes = [C.c_void_p, C.POINTER(C.c_uint64)]
     for name, base in (("weight_f32", "weight"), ("linear_f32", "linear"),
+                       ("fc_weight", "weight"), ("fc", "linear"),
                        ("conv_weight_f32", "conv_weight"), ("conv_f32", "conv"), ("attention_f32", "attention")):
         if hasattr(lib, "tfllm_torch_" + name):
             fn = getattr(lib, "tfllm_torch_" + name)
@@ -349,6 +350,35 @@ class NpuRuntime:
         if weight.runtime is not self:
             raise ValueError("weight belongs to a different runtime")
         return _linear(_tensor(x), self.id, weight.handle, out_features)
+
+    def pack_fc(self, weight):
+        """Prepare a static [out_features, in_features] FC weight on NPU40T."""
+        if self.backend != "npu":
+            raise RuntimeError("FC requires the NPU40T backend")
+        if not hasattr(self._lib, "tfllm_torch_fc_weight") or not hasattr(self._lib, "tfllm_torch_fc"):
+            raise RuntimeError("rebuild libtfllm-torch for FC support")
+        weight = _tensor(weight)
+        if weight.ndim != 2 or not all(1 <= size <= 16384 for size in weight.shape):
+            raise ValueError("FC weight dimensions must be between 1 and 16384")
+        handle = C.c_uint64()
+        self._call("fc_weight", weight.data_ptr(), *weight.shape, int(weight.dtype == torch.float32), C.byref(handle))
+        return PackedWeight(self, handle.value)
+
+    def fc(self, x, weight, out_features):
+        """Run W8A8 FC on one or two flattened FP16 rows and return FP32."""
+        if weight.runtime is not self:
+            raise ValueError("weight belongs to a different runtime")
+        if not hasattr(self._lib, "tfllm_torch_fc"):
+            raise RuntimeError("rebuild libtfllm-torch for FC support")
+        x = _tensor(x)
+        if x.dtype != torch.float16 or x.ndim < 1 or x.shape[-1] == 0:
+            raise ValueError("FC requires an FP16 input with nonempty channels")
+        rows = x.numel() // x.shape[-1]
+        if x.shape[-1] > 16384 or rows not in (1, 2) or not 1 <= out_features <= 16384:
+            raise ValueError("FC requires one or two rows and 1 to 16384 input and output channels")
+        y = torch.empty((*x.shape[:-1], out_features), dtype=torch.float32, device="cpu")
+        self._call("fc", weight.handle, x.data_ptr(), y.data_ptr(), rows, x.shape[-1], out_features)
+        return y
 
     def _activation(self, input, kind, *, inplace=False):
         x = _tensor(input)

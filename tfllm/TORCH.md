@@ -74,7 +74,8 @@ with NpuRuntime(chip=0) as runtime:
 
 `optimize` 原地绑定实例 forward，**不替换原 Module/Parameter**：保留模块类型、hooks、
 `state_dict` 键、共享模块及 tied weight。相同 Parameter 的同类算子共享 packed snapshot；
-准备阶段预量化权重，版本变化或 `load_state_dict`/Parameter 替换后首次运行重新打包。
+准备阶段创建权重快照，通常同时完成预量化。支持短矩阵 FC 的 Linear 到首次调用时按输入行数打包设备权重。
+版本变化或 `load_state_dict`/Parameter 替换后首次运行重新打包。
 禁止 `.data` 绕过版本检测、并发改权重、并发 optimize/restore。暂时保留原权重及打包副本，
 不承诺 CPU 内存只有一份权重。模型先 `.cpu().eval()`，保留所需 FP16/FP32；训练、迁移设备、
 deepcopy/整模型 pickle 或再次适配前应 `restore(model)`；保存/重载 `state_dict` 可直接使用。
@@ -99,6 +100,42 @@ Transformers 同时注册 attention 和 mask 接口，模型配置使用独立�
 任意有限 additive bias、padding 空洞、不同 head 的 mask、dropout、需要 attention weights、
 packed/sliding/custom Transformers mask 不在首版自动融合范围。Wan/FlashVSR 的专用 processor、
 LCSA、Conv3d、LoRA/offload 改写 forward、量化层、自定义 Linear 子类也不会被盲目替换。
+
+## 短矩阵 FC
+
+`NpuFc` 是显式的 NPU40T 低行数投影。权重可用 FP16 或 FP32，输入为 CPU FP16，每次把前导维展开为一行或两行。支持 1–16384 个输入和输出特征，NPU 对尾部补齐后裁剪。执行器把权重按输出通道预量化，按输入行在线量化，并在汇总所有 K 分块的 INT32 部分和后反量化。
+
+```python
+from tfllm.torch import NpuFc, NpuRuntime
+
+with NpuRuntime(memory_fraction=1.0) as runtime, torch.inference_mode():
+    fc = NpuFc.from_linear(router, runtime=runtime)
+    y = fc(x)                       # FP16
+    scores = fc.forward_fp32(x)     # FP32 反量化与 bias
+    values, expert_ids = fc.topk(x, 8)
+```
+
+`topk()` 在 CPU 上排序包含 bias 的 FP32 分数。逐输出权重 scale 和分块部分和会影响分数顺序。硬件阈值过滤器直接接收原始整数累加，当前只用于可比较整数分数的场景。本接口返回 W8A8 路径选出的索引，专家路由需要单独验证与原 FP32 模型的匹配率。TFLLM 内置 MoE router 继续使用 FP32。
+
+两个算子可复用同一个 `NpuRuntime`。FC 调用使用现有 pair worker 和可回收工作区，提交前使用 uncached pair。需要包含 prepared-command API 的 NPU40T SDK。C++ 入口为 `NpuScheduler::PrepareFc()` 和 `RunFcInto()`。
+
+### 同一个 Linear 入口按形状选 FC
+
+```python
+linear = NpuLinear(weight, bias, runtime=runtime)
+output = linear(activation)
+```
+
+用新版 `libtfllm-torch` 时，`NpuLinear`、`optimize()` 和 `make_backend()` 的 Linear 都自动选路。
+NPU40T SDK 支持 FC 命令、使用静态 FP16 权重和 FP16 激活、展平后正好一行或两行、
+K/N 均按 64 对齐时，下列形状走 FC：
+
+- K ≤ 1024 且 N ≤ 2048。
+- K 和 N 都在 4096–16384 之间。
+
+其余输入用通用 Linear 路径。设备权重按实际调用的路径延迟准备，两条路径都调用过时各缓存一份。
+自动 FC 直接写 FP16 投影结果，之后按普通 Linear 的顺序加 bias。
+短 K、窄 N 和非对齐尾块对照见 [板测报告](artifacts/torch-matmul-fc-20261124-board65/REPORT.md)。
 
 ## 快速逐点激活
 

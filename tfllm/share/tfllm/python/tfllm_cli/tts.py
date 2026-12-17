@@ -13,14 +13,16 @@ import tempfile
 import threading
 import wave
 
-CACHE_VERSION = 1
+CACHE_VERSION = 3
+KV_CACHE_DTYPE_KEY = "tfllm.breeze.kv_cache_dtype"
 
 
-def gguf_architecture(path):
+def _gguf_strings(path, keys):
     """Read only GGUF metadata, with bounded reads even for malformed files."""
     with Path(path).open("rb") as stream:
+        limit = min(os.fstat(stream.fileno()).st_size, 64*1024*1024)
         def read(n):
-            if n < 0 or stream.tell()+n > min(Path(path).stat().st_size, 64*1024*1024):
+            if n < 0 or stream.tell()+n > limit:
                 raise ValueError("invalid/oversized GGUF metadata")
             data = stream.read(n)
             if len(data) != n:
@@ -58,14 +60,60 @@ def gguf_architecture(path):
         count = integer("Q")
         if count > 100000:
             raise ValueError("oversized GGUF metadata")
+        result = {}
         for _ in range(count):
             key, kind = string(), integer("I")
-            if key == "general.architecture":
+            if key in keys:
                 if kind != 8:
-                    raise ValueError("GGUF architecture must be a string")
-                return string()
-            skip(kind)
-    raise ValueError("GGUF architecture is missing")
+                    raise ValueError("GGUF metadata must be a string: " + key)
+                result[key] = string()
+                if result.keys() == keys:
+                    break
+            else:
+                skip(kind)
+    return result
+
+
+def gguf_architecture(path):
+    value = _gguf_strings(path, {"general.architecture"}).get("general.architecture")
+    if value is None:
+        raise ValueError("GGUF architecture is missing")
+    return value
+
+
+def _validate_imported_breeze(model, kv_policy):
+    if kv_policy not in {"preserve", "fp16"}:
+        raise ValueError("Invalid Breeze KV cache policy")
+    keys = {"general.architecture", KV_CACHE_DTYPE_KEY}
+    fields = _gguf_strings(model, keys)
+    if fields.get("general.architecture") != "breeze-tts-2":
+        raise ValueError("expected a breeze-tts-2 GGUF")
+    declared = fields.get(KV_CACHE_DTYPE_KEY)
+    if declared != ("fp16" if kv_policy == "fp16" else None):
+        raise ValueError("Breeze GGUF does not match KV cache policy " + kv_policy)
+
+
+def _load_import_cache(directory, requested_policy, *, current=False):
+    manifest = json.loads((directory / "breeze.json").read_text())
+    version = manifest.get("version")
+    if version not in (1, 2, CACHE_VERSION) or (current and version != CACHE_VERSION):
+        raise ValueError("Unsupported Breeze cache version; re-import the original model")
+    model = directory / manifest["gguf"]
+    if not model.is_file():
+        raise ValueError("Incomplete Breeze cache; re-import after removing its incomplete directory")
+    if version == 1:
+        if requested_policy == "fp16":
+            _validate_imported_breeze(model, requested_policy)
+        elif gguf_architecture(model) != "breeze-tts-2":
+            raise ValueError("expected a breeze-tts-2 GGUF")
+        return model
+    saved_policy = manifest.get("kv_cache_dtype")
+    if (version == 2 and saved_policy != "fp16") or (
+        (current or requested_policy == "fp16") and requested_policy != saved_policy
+    ):
+        raise ValueError("Breeze import cache does not match the requested KV cache policy")
+    _validate_imported_breeze(model, saved_policy)
+    return model
 
 
 def is_local_breeze(model):
@@ -168,6 +216,9 @@ def converter_path(bin_dir):
 
 def prepare(args, bin_dir):
     from .models import download, fingerprint
+    kv_policy = getattr(args, "tts_kv_cache_type", "preserve")
+    if kv_policy not in {"preserve", "fp16"}:
+        raise ValueError("Invalid Breeze KV cache policy")
     path = Path(args.model).expanduser()
     if not path.exists():
         if path.is_absolute() or args.model.startswith("."):
@@ -182,17 +233,16 @@ def prepare(args, bin_dir):
             raise ValueError("Select one Breeze HF snapshot explicitly")
         path = choices[0].resolve()
     if path.is_dir() and (path / "breeze.json").is_file():
-        manifest = json.loads((path / "breeze.json").read_text())
-        if manifest.get("version") != CACHE_VERSION:
-            raise ValueError("Unsupported Breeze cache version; re-import the original model")
-        path = path / manifest["gguf"]
+        return _load_import_cache(path, kv_policy)
     if path.is_dir() and (args.gguf_file or not (path / "config.json").is_file()):
         files = list(path.glob(args.gguf_file or "*.gguf"))
         if len(files) != 1:
             raise ValueError("Select one Breeze GGUF with --gguf-file or an explicit file path")
         path = files[0]
     if path.is_file():
-        if gguf_architecture(path) != "breeze-tts-2":
+        if kv_policy == "fp16":
+            _validate_imported_breeze(path, kv_policy)
+        elif gguf_architecture(path) != "breeze-tts-2":
             raise ValueError("expected a breeze-tts-2 GGUF")
         return path
     if not is_local_breeze(path) or not (path / "audio_tokenizer/config.json").is_file():
@@ -204,7 +254,7 @@ def prepare(args, bin_dir):
     backbone_quantization = getattr(args, "backbone_quantization", "preserve")
     key = hashlib.sha256(json.dumps([CACHE_VERSION, fingerprint(files),
         [hashlib.sha256(p.read_bytes()).hexdigest() for p in implementation],
-        args.tts_quantization, args.depth_quantization, backbone_quantization]).encode()).hexdigest()
+        args.tts_quantization, args.depth_quantization, backbone_quantization, kv_policy]).encode()).hexdigest()
     root = Path(args.cache_dir).expanduser().resolve() / "breeze"
     root.mkdir(parents=True, exist_ok=True)
     target = root / key
@@ -215,17 +265,15 @@ def prepare(args, bin_dir):
                 temp = Path(temp)
                 command = [sys.executable, str(converter), str(path), "--output", str(temp / "model.gguf"),
                            "--dtype", args.tts_quantization, "--depth-dtype", args.depth_quantization,
-                           "--backbone-dtype", backbone_quantization]
+                           "--backbone-dtype", backbone_quantization, "--kv-cache-dtype", kv_policy]
                 print("TFLLM Breeze import: " + " ".join(command), file=sys.stderr, flush=True)
                 subprocess.run(command, check=True, stdout=sys.stderr)
+                _validate_imported_breeze(temp / "model.gguf", kv_policy)
                 (temp / "breeze.json").write_text(json.dumps({"version": CACHE_VERSION, "gguf": "model.gguf",
                     "source": str(path), "quantization": args.tts_quantization, "depth_quantization": args.depth_quantization,
-                    "backbone_quantization": backbone_quantization}))
+                    "backbone_quantization": backbone_quantization, "kv_cache_dtype": kv_policy}))
                 temp.rename(target)
-    model = target / "model.gguf"
-    if not model.is_file() or gguf_architecture(model) != "breeze-tts-2":
-        raise ValueError("Incomplete Breeze cache; re-import after removing its incomplete directory")
-    return model
+    return _load_import_cache(target, kv_policy, current=True)
 
 
 def run(args, profile_build=False):

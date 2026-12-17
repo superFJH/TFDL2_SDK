@@ -28,14 +28,17 @@ class _PackedModule(nn.Module):
 
     def prepare(self):
         with self._packing_lock:
-            weight = self.weight
-            if tuple(weight.shape) != self._weight_shape:
-                raise ValueError("reloaded weight shape differs from this module's geometry")
-            version = (id(weight), weight.data_ptr(), weight._version)
+            version = self._weight_version()
             if self._packed is None or self._version != version:
                 packed = self._pack()
                 self._packed, self._version = packed, version
             return self._packed
+
+    def _weight_version(self):
+        weight = self.weight
+        if tuple(weight.shape) != self._weight_shape:
+            raise ValueError("reloaded weight shape differs from this module's geometry")
+        return id(weight), weight.data_ptr(), weight._version
 
     def close(self):
         with self._packing_lock:
@@ -87,6 +90,28 @@ class NpuLinear(_PackedModule):
         packed = self.prepare()
         y = _linear_fp32(x, self.runtime.id, packed.handle, self.out_features)
         return y if self.bias is None else y + self.bias.to(y.dtype)
+
+
+class NpuFc(NpuLinear):
+    """Explicit NPU40T W8A8 Linear for one or two FP16 rows."""
+
+    def _pack(self):
+        return self.runtime.pack_fc(self.weight)
+
+    def forward_fp32(self, x):
+        if x.ndim < 1 or x.shape[-1] != self.in_features:
+            raise ValueError("FC input feature count differs from weight")
+        y = self.runtime.fc(x, self.prepare(), self.out_features)
+        return y if self.bias is None else y + self.bias.float()
+
+    def forward(self, x):
+        return self.forward_fp32(x).to(torch.float16)
+
+    def topk(self, x, k, *, sorted=True):
+        """Rank dequantized FP32 scores with bias on the CPU."""
+        if type(k) is not int or not 1 <= k <= self.out_features:
+            raise ValueError("FC TopK requires 1 <= k <= out_features")
+        return torch.topk(self.forward_fp32(x), k, dim=-1, sorted=sorted)
 
 
 def _pair(value):

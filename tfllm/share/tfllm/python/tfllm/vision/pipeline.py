@@ -231,6 +231,8 @@ def attach(model, *, family, runtime, processor=None, provider="official", task=
         state = model._tfllm_optimization
         attention_ids = attention.install(model, state)
         state.report.scope = "SAM/Depth Anything CPU model; external FP16/FP32 projections/activations and scoped SDPA; functional/custom code is not fully audited"
+        state.report.add(family, "activation_contract", "unverified",
+                         "Torch graph can carry FP32 between operators; scoped routing does not certify BF16/FP16 graph edges")
         state.report.add(family + ".sdpa", "attention", "routed", "scoped FAST SDPA with mask/bias" if getattr(runtime,'attention_fast',False) else "scoped SDPA; finite positional bias remains original")
         for path, module in model.named_modules():
             if isinstance(module, (nn.LayerNorm, nn.Embedding, nn.BatchNorm2d)):

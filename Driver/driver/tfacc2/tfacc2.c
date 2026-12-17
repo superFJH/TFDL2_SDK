@@ -4,6 +4,7 @@
 #include <linux/capability.h>
 #include <linux/hugetlb.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/limits.h>
 #include <linux/mm.h>
 #include <linux/scatterlist.h>
@@ -95,6 +96,7 @@ struct tf_huge_region {
 
 static LIST_HEAD(tf_huge_regions);
 static DEFINE_MUTEX(tf_memory_mutex);
+static struct mutex app_mutex;
 static u32 tf_next_huge_region_id = 1;
 
 static void tf_rollback_kbuf(struct kbuf *kbuf_p);
@@ -435,59 +437,7 @@ out_unlock:
     return copy_to_user(arg, &request, sizeof(request)) ? -EFAULT : 0;
 }
 
-#define TF_CACHE_INVALID_REQ_OFFSET       0x0058
-#define TF_CACHE_INVALID_ADDR_OFFSET      0x005c
-#define TF_CACHE_INVALID_ADDR_HI_OFFSET   0x0060
-#define TF_CACHE_INVALID_LEN_OFFSET       0x0064
-#define TF_CACHE_INVALID_ACK_OFFSET       0x0068
-#define TF_CACHE_MAKE_INVALID_RANGE       1U
-#define TF_CACHE_INVALID_TIMEOUT_US       1000000U
-
-static int tf_cache_invalidate_dma_range(struct tf_device *dev, int chip_id,
-                                         u64 dma_addr, u64 length)
-{
-    int first_core;
-    int core;
-
-    if (chip_id < 0 || chip_id >= chips || !length || length > U32_MAX ||
-        dma_addr > U64_MAX - length) {
-        return -EINVAL;
-    }
-
-    first_core = chip_id * TFACC_REG_CNT;
-    for (core = 0; core < TFACC_REG_CNT; ++core) {
-        u8 __iomem *cache = dev->ioreg_cache[first_core + core];
-        unsigned int waited;
-
-        if (!cache) {
-            return -ENODEV;
-        }
-
-        writel(lower_32_bits(dma_addr),
-               cache + TF_CACHE_INVALID_ADDR_OFFSET);
-        writel(upper_32_bits(dma_addr),
-               cache + TF_CACHE_INVALID_ADDR_HI_OFFSET);
-        writel((u32)length, cache + TF_CACHE_INVALID_LEN_OFFSET);
-        writel(TF_CACHE_MAKE_INVALID_RANGE,
-               cache + TF_CACHE_INVALID_REQ_OFFSET);
-
-        for (waited = 0; waited < TF_CACHE_INVALID_TIMEOUT_US; ++waited) {
-            if (readl(cache + TF_CACHE_INVALID_ACK_OFFSET) == 1U) {
-                break;
-            }
-            udelay(1);
-        }
-        if (waited == TF_CACHE_INVALID_TIMEOUT_US) {
-            printk(KERN_ERR
-                   "tfacc: cache invalidation timed out on chip %d core %d, dma 0x%llx, len 0x%llx\n",
-                   chip_id, core, (unsigned long long)dma_addr,
-                   (unsigned long long)length);
-            return -ETIMEDOUT;
-        }
-    }
-
-    return 0;
-}
+#include "tfacc_cache_runtime.h"
 
 static int tf_kbuf_chip_id(const struct kbuf *kbuf_p)
 {
@@ -501,14 +451,14 @@ static int tf_kbuf_chip_id(const struct kbuf *kbuf_p)
     return -1;
 }
 
-static bool tf_dma_range_owned_locked(struct tf_device *dev, pid_t tgid,
-                                      int chip_id, u64 dma_addr, u64 length)
+static int tf_owned_dma_mmap_id_locked(struct tf_device *dev, pid_t tgid,
+                                       int chip_id, u64 dma_addr, u64 length)
 {
     struct kbuf *kbuf_p;
     int bucket;
 
     if (!length || dma_addr > U64_MAX - length) {
-        return false;
+        return 0;
     }
 
     hash_for_each(dev->buf_list, bucket, kbuf_p, list) {
@@ -522,34 +472,52 @@ static bool tf_dma_range_owned_locked(struct tf_device *dev, pid_t tgid,
         }
         if (dma_addr >= buffer_start &&
             dma_addr + length <= buffer_start + buffer_length) {
-            return true;
+            return kbuf_p->mmap_id;
         }
     }
-    return false;
+    return 0;
 }
 
 static int tf_ioctl_cache_invalidate(struct tf_device *dev, void __user *arg)
 {
     struct tf_cache_invalidate request;
-    int retval;
+    unsigned long deadline;
+    int first, end, mmap_id = 0, retval;
 
-    if (copy_from_user(&request, arg, sizeof(request))) {
+    if (copy_from_user(&request, arg, sizeof(request)))
         return -EFAULT;
-    }
     if (request.api_version != TF_CACHE_API_VERSION || request.flags ||
-        request.reserved || request.length > U32_MAX) {
+        request.reserved || request.chip_id < 0 || request.chip_id >= chips ||
+        !request.length || request.length > U32_MAX)
         return -EINVAL;
-    }
 
+    /* Preserve the synchronous range ABI. Never resume a pending request
+     * against a different allocation that reused the same DMA address. */
+    first = request.chip_id * TFACC_REG_CNT;
+    end = first + TFACC_REG_CNT;
+    deadline = jiffies + msecs_to_jiffies(TF_CACHE_IDLE_TIMEOUT_MS);
     mutex_lock(&tf_memory_mutex);
-    if (!tf_dma_range_owned_locked(dev, current->tgid, request.chip_id,
-                                   request.dma_addr, request.length)) {
-        retval = -EPERM;
-    } else {
-        retval = tf_cache_invalidate_dma_range(dev, request.chip_id,
-                                               request.dma_addr,
-                                               request.length);
-    }
+    do {
+        int id = tf_owned_dma_mmap_id_locked(dev, current->tgid, request.chip_id,
+                                             request.dma_addr, request.length);
+
+        if (!id || (mmap_id && id != mmap_id)) {
+            retval = -EPERM;
+            break;
+        }
+        mmap_id = id;
+        mutex_lock(&app_mutex);
+        for (; first < end; first += 2) {
+            retval = tf_cache_service_locked(dev, first, request.dma_addr,
+                                             request.length);
+            if (retval)
+                break;
+        }
+        mutex_unlock(&app_mutex);
+        if (retval != -EAGAIN)
+            break;
+        retval = tf_cache_retry(dev, first, false, deadline);
+    } while (!retval);
     mutex_unlock(&tf_memory_mutex);
     return retval;
 }
@@ -850,6 +818,9 @@ static int tf_ioctl_model_pool_alloc(struct tf_device *dev, void __user *arg)
     required = ALIGN(request.required_length, (u64)PAGE_SIZE);
 
     mutex_lock(&tf_memory_mutex);
+    retval = tf_cache_prepare_allocation(dev, request.chip_id);
+    if (retval)
+        goto out_unlock;
     if (!tf_has_reserved_anchor_locked(request.chip_id, current->tgid)) {
         retval = -ENXIO;
         goto out_unlock;
@@ -991,13 +962,6 @@ selected_window:
         dev->mmap_id_counter = 11000;
     }
 
-    retval = tf_cache_invalidate_dma_range(dev, request.chip_id,
-                                           kbuf_p->phy_addr, allocated);
-    if (retval) {
-        tf_rollback_kbuf(kbuf_p);
-        kfree(kbuf_p);
-        goto out_unlock;
-    }
     hash_add(dev->buf_list, &kbuf_p->list,
              kbuf_p->mmap_id & TF_BUF_HASHMASK);
 
@@ -1099,6 +1063,7 @@ static int tf_ioctl_model_pool_free(struct tf_device *dev, void __user *arg)
             goto out_unlock;
         }
 
+        tf_cache_retire(dev, tf_kbuf_chip_id(kbuf_p), current->tgid);
         backend = kbuf_p->backend;
         pool_index = kbuf_p->pool_index;
         region = kbuf_p->huge_region;
@@ -1127,7 +1092,6 @@ static int tf_get_reserve_ddr_blocks(struct ReserveDDRBlock* p) {
 }
 
 /* app lock */
-static struct mutex app_mutex;
 static spinlock_t app_spin_lock;
 
 #define MAX_APP_LOCK_RECORDS 500
@@ -1278,6 +1242,8 @@ static void finishAppLockRecord(struct tf_device* dev, int tfaccID) {
 
     dev->holdTFACCPid[tfaccID] = -1;
     dev->holdTFACCTgid[tfaccID] = -1;
+    if (dev->holdTFACCTgid[tfaccID ^ 1] == -1)
+        wake_up_all(&dev->cache_pair[tfaccID / 2].idle);
     app_lock_records[offset].unlockTime = jiffies;
     app_lock_records[offset].isHolding = 0;
 
@@ -1296,7 +1262,7 @@ static int tf_app_try_lock(struct tf_device* dev, int* p) {
     p++;
     __get_user(tfaccID, p);
 
-    if (tfaccID < 0 || tfaccID >= MAX_TFACC_CNT) {
+    if (tfaccID < 0 || tfaccID >= chips * TFACC_REG_CNT) {
         DPRINTK("TFACCID is not valid: %d\n", tfaccID);
         return -EBADMSG;
     }
@@ -1306,12 +1272,6 @@ static int tf_app_try_lock(struct tf_device* dev, int* p) {
     // DPRINTK("Current lock holder pid: %d, tgid: %d, tfacc: %d \n",
     // dev->holdTFACCPid[tfaccID], dev->holdTFACCTgid[tfaccID], tfaccID);
 
-    // 如果已经持有锁，直接返回成功
-    if (dev->holdTFACCTgid[tfaccID] == current->tgid) {
-        DPRINTK("ALREADY HOLD TFACC, %d, tfacc: %d\n", current->pid, tfaccID);
-        return 0;
-    }
-
     while (true) {
         // 尝试进入临界区
         // DPRINTK("[ENTERING ZONE], pid: %d, tgid: %d, tfaccID: %d \n", current->pid, current->tgid, tfaccID);
@@ -1320,8 +1280,15 @@ static int tf_app_try_lock(struct tf_device* dev, int* p) {
         if (dev->holdTFACCTgid[tfaccID] == current->tgid) {
             lock_pid = current->pid;
         } else if (dev->holdTFACCPid[tfaccID] == -1) {
-            lock_pid = current->pid;
-            insertAppLockRecord(dev, tfaccID);
+            int err = tf_cache_before_lock(dev, tfaccID, current->tgid);
+
+            if (!err) {
+                lock_pid = current->pid;
+                insertAppLockRecord(dev, tfaccID);
+            } else if (err != -EAGAIN) {
+                mutex_unlock(&app_mutex);
+                return err;
+            }
         }
         mutex_unlock(&app_mutex);
         // DPRINTK("[QUIT ZONE], pid: %d, tgid: %d, tfaccID: %d \n", current->pid, current->tgid, tfaccID);
@@ -1364,7 +1331,7 @@ static int tf_app_try_unlock(struct tf_device* dev, int* p) {
     int tfaccID = -1;
     __get_user(tfaccID, (int*) (p) );
 
-    if (tfaccID < 0 || tfaccID >= MAX_TFACC_CNT) {
+    if (tfaccID < 0 || tfaccID >= chips * TFACC_REG_CNT) {
         DPRINTK("TFACCID is not valid: %d\n", tfaccID);
         return -EBADMSG;
     }
@@ -1640,6 +1607,11 @@ static struct tf_device * tf_create_and_init_device(int device_id_counter) {
         dev->holdTFACCPid[c] = -1;
         dev->holdTFACCTgid[c] = -1;
     }
+    /* The previous module/boot owner may have left lines in either L1. */
+    for (c = 0; c < MAX_TFACC_CNT / 2; ++c) {
+        dev->cache_pair[c].retired = true;
+        init_waitqueue_head(&dev->cache_pair[c].idle);
+    }
     DPRINTK("dev tfacc inited\n");
 
     DPRINTK("isBusy = %d\n", dev->isBusy);
@@ -1883,6 +1855,7 @@ static int tf_release(struct inode *inode, struct file *filp) {
     DPRINTK("isBusy = %d\n", dev->isBusy);
     spin_unlock(&dev->lock);
 
+    tf_cache_retire(dev, -1, last_user ? 0 : current->tgid);
     tf_reset_memory_owner(current->tgid, last_user);
     if (last_user) {
         tf_remove_device_buf(dev);
@@ -2464,6 +2437,7 @@ static void tf_ioctl_clear(struct tf_device * dev) {
     DPRINTK("ENTER\n");
 
     mutex_lock(&tf_memory_mutex);
+    tf_cache_retire(dev, -1, 0);
     tf_remove_device_buf(dev);
     tf_reset_memory_owner(0, true);
     dev->mmap_id_counter = 1;
@@ -2740,34 +2714,24 @@ static int tf_ioctl_create(struct tf_device * dev, void * arg) {
         goto after_alloc_io_param;
     }
 
-    dev->useDDR2 = io_param->useDDR2;
-
     mutex_lock(&tf_memory_mutex);
 
     //create kbuf
-    if (io_param->uncache & ~(TF_BUF_FLAG_UNCACHED |
-                              TF_BUF_FLAG_RESERVED_ONLY)) {
+    if (io_param->useDDR2 < 0 || io_param->useDDR2 >= chips ||
+        (io_param->uncache & ~(TF_BUF_FLAG_UNCACHED | TF_BUF_FLAG_RESERVED_ONLY))) {
         retval = -EINVAL;
         goto after_unlock_memory;
     }
+    retval = tf_cache_prepare_allocation(dev, io_param->useDDR2);
+    if (retval)
+        goto after_unlock_memory;
+    dev->useDDR2 = io_param->useDDR2;
     if (!(kbuf_p = tf_create_and_init_kbuf(
                   dev, io_param->len,
                   io_param->uncache & TF_BUF_FLAG_RESERVED_ONLY))) {
         DPRINTK("fail to create_and_init kbuf\n");
         retval = -ENOMEM;
         goto after_unlock_memory;
-    }
-
-    /* Stable tfnn writes zero to CACHE_INVALID_ADDR_HI.  Invalidate every
-     * newly allocated high-address driver chunk here with its complete DMA
-     * address before tfnn subdivides or reuses it. */
-    if (upper_32_bits(kbuf_p->phy_addr)) {
-        retval = tf_cache_invalidate_dma_range(dev, dev->useDDR2,
-                                               kbuf_p->phy_addr,
-                                               kbuf_p->len);
-        if (retval) {
-            goto after_init_kbuf;
-        }
     }
 
     if (io_param->uncache & TF_BUF_FLAG_UNCACHED) {
@@ -2793,8 +2757,6 @@ static int tf_ioctl_create(struct tf_device * dev, void * arg) {
     after_add_to_hlist:
     mutex_lock(&tf_memory_mutex);
     hash_del(&kbuf_p->list);
-
-    after_init_kbuf:
     tf_rollback_kbuf(kbuf_p);
     kfree(kbuf_p);
     mutex_unlock(&tf_memory_mutex);

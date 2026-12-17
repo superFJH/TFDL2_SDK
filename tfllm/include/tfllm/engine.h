@@ -161,6 +161,10 @@ public:
     // Internal long-K reduction: add unrounded FP32 partials into operator
     // scratch and narrow once after the full K. Not an activation boundary.
     virtual void AccumulateFp16(const Tensor&,const Activation&,size_t rows,float* sum,size_t stride);
+    // Optional bias-free Up projection. Replace the FP16 gate in place with
+    // half(SiLU(gate) * half(up)), and publish each row's absolute FP16 peak.
+    // A declined call leaves gate untouched. All shard readers drain on return.
+    virtual bool TrySiluUp(const Tensor&,const QuantizedInput&,Fp16OutputView,uint16_t*) {return false;}
 };
 // Adapt dense weights to finite hardware dimensions. Each K partial is
 // dequantized by the inner backend, then accumulated in FP32. Padding is zero.

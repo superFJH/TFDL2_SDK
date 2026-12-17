@@ -1,9 +1,9 @@
 # TFACC2 Linux 驱动源码导读
 
-> 对应驱动版本：`0.9.0`\
+> 对应驱动版本：`0.9.1`\
 > 主要源码：[tfacc2.c](./tfacc2.c)、[tfacc2.h](./tfacc2.h)、
 > [tfacc_hugepage_uapi.h](./tfacc_hugepage_uapi.h)、
-> [tfacc_cache_uapi.h](./tfacc_cache_uapi.h)、
+> [tfacc_cache_uapi.h](./tfacc_cache_uapi.h)、[tfacc_cache_runtime.h](./tfacc_cache_runtime.h)、
 > [tfacc_address_uapi.h](./tfacc_address_uapi.h)、
 > [tfacc_model_pool_uapi.h](./tfacc_model_pool_uapi.h)、
 > [tf_hugepage_register.c](./tf_hugepage_register.c)
@@ -217,6 +217,7 @@ return error
 | `tfacc2.c` | 驱动主体：初始化、MMIO、内存、mmap、ioctl、锁和卸载 |
 | `tfacc_hugepage_uapi.h` | HugePage 注册/查询/清理 ABI |
 | `tfacc_cache_uapi.h` | 64 位 cache invalid ABI |
+| `tfacc_cache_runtime.h` | 核对交接、地址复用和显式缓存失效的互斥 |
 | `tfacc_address_uapi.h` | 共享 L1 高位地址 ABI |
 | `tfacc_model_pool_uapi.h` | 构建期同一高位模型池分配 ABI |
 | `tf_hugepage_register.c` | 用户态 HugePage 管理工具 |
@@ -230,7 +231,7 @@ return error
 
 ### 4.1 模块元数据和调试宏
 
-- `DRIVER_VERSION` 是模块版本，当前为 `0.9.0`；
+- `DRIVER_VERSION` 是模块版本，当前为 `0.9.1`；
 - `MODULE_AUTHOR/DESCRIPTION/LICENSE/VERSION` 会进入 `.ko` 元数据；
 - `DPRINTK` 仅在定义 `TF_DEBUG` 时输出；
 - `assert` 和 `DASSERT2` 也是调试日志，不会像用户态 `assert()` 那样终止执行。
@@ -573,13 +574,16 @@ TFEngine DriverInvalidateCache(full_dma_addr)
   -> ioctl
   -> tf_ioctl_cache_invalidate()
   -> 验证范围属于当前 TGID
-  -> tf_cache_invalidate_dma_range()
-  -> 对 chip 的 8 个 cache 写 low/high/length/request
-  -> 轮询 ACK，最多 1 秒
+  -> 对每个核对调用 tf_cache_service_locked()
+  -> 在两核都空闲时预留核对，写 64 位地址、长度和请求
+  -> 每核等 ACK，最长 1 秒
 ```
 
-驱动在返回新的高地址大块前先 invalid 一次；TFEngine 在释放高地址 `MmapBuf` 前
-再 invalid 一次。该 ioctl 也保持了对旧用户态调用者的 ABI 兼容。
+从 0.9.1 起，`TF_MODEL_POOL_ALLOC` 和 `TF_BUF_CREATE` 不再对每个新段
+发起全芯片范围失效。驱动跟踪已释放地址可能驻留的核对，在复用前清理。
+旧版用户态可继续调用原有 ioctl。高地址旧式 `MmapBuf` 在释放前仍可
+显式请求同步失效。调用者应先结束正在使用该区域的命令并释放相关核锁。
+驱动层的处理不替代用户态对同一大块内子分配的生命周期管理。
 
 ---
 
@@ -782,31 +786,39 @@ chip 和 ID。越过末尾返回 `-ENOENT`，用户工具用它作为列表结�
 
 #### `tf_ioctl_model_pool_alloc(dev, arg)`
 
-这是 0.9.0 的构建期模型池入口。`requested_high=AUTO` 时，它遍历硬件支持的
+这是 0.9.1 的构建期模型池入口。`requested_high=AUTO` 时，它遍历硬件支持的
 8-bit high，选择“容量足够且剩余最大”的窗口；后续调用传回这个确定 high。
 一次 ioctl 只返回一个连续段，优先选择当前最大的段，最大不超过 `int len` 能表达
-的范围。函数更新对应 backend 的 bump offset，建立 `kbuf/mmap_id`，先做完整
-64 位 cache invalid，再把物理地址、DMA 地址、长度和 high 复制回用户态。任一步
-失败都会调用 `tf_rollback_kbuf()` 恢复刚推进的 offset。
+的范围。选段前先检查待清理的核对。分配器更新对应 backend 的 bump offset，
+建立 `kbuf/mmap_id`，再把物理地址、DMA 地址、长度和 high 复制回用户态。
+复制失败时调用 `tf_rollback_kbuf()` 恢复刚推进的 offset。
 
 ### 13.3 cache invalid 函数
 
-#### `tf_cache_invalidate_dma_range(dev, chip_id, dma_addr, length)`
+#### `tf_cache_retire()` 和 `tf_cache_prepare_allocation()`
 
-- 验证 chip、长度和整数溢出；
-- 遍历该 chip 的 8 个 cache；
-- 写 invalid 地址低位、高位、长度和 request；
-- 每个 cache 最多轮询 ACK 1 秒；
-- 超时打印 cache/core/DMA 范围并返回 `-ETIMEDOUT`。
+模块初次使用、模型池释放、进程关闭和全局清理会标记可能残留旧地址的核对。
+`cached_tgid` 为正时表示自上次完整失效后只服务过这个进程，0 表示混用或未知，
+-1 表示已清空。选段前检查本芯片所有标记，逐对独立完成 type 7 失效。
+等待时释放 `tf_memory_mutex`，醒来后从第一对重新检查，以覆盖期间新增的释放。
+此时尚未选取具体段，也不跨等待保存分配器对象指针。
 
-为什么所有 8 个 cache 都做：一块内存可能曾被同 chip 的不同 TFACC 使用，驱动无法
-只凭 buffer 元数据知道具体驻留在哪一个 cache。
+#### `tf_cache_before_lock()` 和 `tf_cache_service_locked()`
+
+进程首次接管其他进程使用过的空闲核对，或接管待清理的核对时，驱动先清理两核。
+同进程续用且无待清理地址时无需新增缓存请求。服务期间通过 `app_mutex` 检查
+两个核的所有权并预留该核对。等待硬件 ACK 时放开 `app_mutex`，其他核对可继续工作。
+释放者需在解锁前完成在途命令并写回有效输出。完整失效可能丢弃未写回的脏行。
+
+显式范围失效仍覆盖指定芯片的全部核。遇到忙核时按核对等待，等待空闲的预算为
+5 秒，超出时返回 `-EBUSY`。单核 ACK 超时返回 `-ETIMEDOUT` 并隔离该核对，
+后续访问返回 `-EIO`。应停止使用设备，排查硬件并重新加载模块。
 
 #### `tf_kbuf_chip_id(kbuf_p)`
 
 根据 backend 找出 buffer 所属 chip：HugePage 从 region 取，reserved 从 block 取。
 
-#### `tf_dma_range_owned_locked(dev, tgid, chip_id, dma_addr, length)`
+#### `tf_owned_dma_mmap_id_locked(dev, tgid, chip_id, dma_addr, length)`
 
 在 `dev->buf_list` 中查找一个同 TGID、同 chip、且完整包含请求范围的驱动大块。
 函数名中的 `_locked` 表示调用者必须已经持有 `tf_memory_mutex`。
@@ -814,7 +826,7 @@ chip 和 ID。越过末尾返回 `-ENOENT`，用户工具用它作为列表结�
 #### `tf_ioctl_cache_invalidate(dev, arg)`
 
 复制并验证 UAPI 请求，在 `tf_memory_mutex` 下完成所有权检查，然后调用底层 invalid。
-不允许进程 invalid 不属于自己的 DMA 地址。
+等待后重新检查所有权和原 `mmap_id`。无权访问或同地址已重新分配时返回 `-EPERM`。
 
 #### `tf_get_reserve_ddr_blocks(p)`
 
@@ -851,7 +863,7 @@ chip 和 ID。越过末尾返回 `-ENOENT`，用户工具用它作为列表结�
 
 - 从用户数组读取等待时间和 TFACC ID；
 - 同 TGID 已持有则幂等成功；
-- 在 `app_mutex` 下检查空闲并写入所有者；
+- 在 `app_mutex` 下检查空闲和维护状态，必要时先完成核对清理，再写入所有者；
 - 未成功时按等待参数重试。
 
 当前通过 `udelay(10)` 忙等，会占用 CPU；更标准的实现可改成 waitqueue/completion。
@@ -1127,9 +1139,9 @@ clamp full TFACC，按 `skipFullSwRst` 决定是否切 reset，再关闭相关�
 #### `tf_ioctl_create(dev, arg)`
 
 1. 从用户复制旧 `tf_buf_io_param`；
-2. 设置目标 chip `useDDR2`；
-3. 在 `tf_memory_mutex` 下调用大块分配器；
-4. 高地址大块在返回前执行完整 64 位 cache invalid；
+2. 校验目标 chip 和 flags；
+3. 在选段前检查并处理该 chip 待清理的核对；
+4. 在 `tf_memory_mutex` 下设置 `useDDR2` 并分配大块；
 5. 记录下一次 mmap 是否 writecombine；
 6. 把 `kbuf` 插入哈希表；
 7. 返回 DMA 地址和 mmap ID；
@@ -1493,10 +1505,11 @@ tf_hugepage_register --list
 | errno | 名称 | 在本驱动中的常见原因 |
 |---:|---|---|
 | 1 | `EPERM` | 无 CAP_SYS_ADMIN；高位 ioctl 未成对持锁；cache 范围不属于当前 TGID |
+| 5 | `EIO` | 核对因先前 cache 维护失败被隔离 |
 | 6 | `ENXIO` | 模型池请求前，当前 TGID/chip 尚未建立 reserved anchor |
 | 12 | `ENOMEM` | reserved/HugePage 空间不足；第一块 reserved anchor 失败；内核分配失败 |
 | 14 | `EFAULT` | 用户指针不可访问；copy_to/from_user 失败；pin 页不完整 |
-| 16 | `EBUSY` | 清理 HugePage 时仍有 NPU 应用或 region owner |
+| 16 | `EBUSY` | 清理 HugePage 时仍有应用或 region owner，或等待核对空闲超时 |
 | 17 | `EEXIST` | HugePage 物理范围重复注册 |
 | 22 | `EINVAL` | UAPI 版本/flags/长度/chip/高位非法；可能仍加载旧驱动 |
 | 28 | `ENOSPC` | 没有任何一个 high 的聚合剩余容量能满足完整模型池 |

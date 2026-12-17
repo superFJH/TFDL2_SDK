@@ -278,7 +278,7 @@ def optimize(model, *, runtime, strict=True, operators=("linear", "conv2d", "con
                     state.report.add(path, kind, "routed", "CPU activation policy: " + activation_policy)
                     continue
                 kind, geometry = _module_geometry(module)
-                state.weights.get(module.weight, kind, geometry)  # Prepack before mutating model.
+                state.weights.get(module.weight, kind, geometry)  # Snapshot before mutating model.
                 planned.append((module, path, kind, geometry))
                 state.report.add(path, kind, "npu" if runtime.backend == "npu" else "cpu_reference")
             except (Unsupported, NotImplementedError, TypeError, ValueError) as error:

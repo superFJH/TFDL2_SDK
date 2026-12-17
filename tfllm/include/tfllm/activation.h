@@ -1,10 +1,61 @@
 #pragma once
+#include "tfllm/host_activation_pool.h"
 #include "tfllm/model.h"
 #include <functional>
+#include <new>
+#include <type_traits>
 
 namespace tfllm {
-// IEEE binary16 bits, never a vector<float> with rounded values.
-using Activation = std::vector<uint16_t>;
+namespace detail {
+template<class T>
+struct ActivationAllocator : std::allocator<T> {
+    ActivationAllocator() noexcept=default;
+    template<class U> ActivationAllocator(const ActivationAllocator<U>&) noexcept {}
+    template<class U> struct rebind {using other=ActivationAllocator<U>;};
+
+    T* allocate(size_t n) {
+        if constexpr(std::is_same_v<T,uint16_t>) {
+            if(n>=HostActivationPool::MinElements)
+                if(auto* pool=HostActivationPool::Current())
+                    if(auto* data=pool->Take(n))return data;
+        }
+        return std::allocator<T>::allocate(n);
+    }
+    void deallocate(T* data,size_t n) noexcept {
+        if constexpr(std::is_same_v<T,uint16_t>) {
+            if(n>=HostActivationPool::MinElements)
+                if(auto* pool=HostActivationPool::Current())
+                    if(pool->Recycle(data,n))return;
+        }
+        std::allocator<T>::deallocate(data,n);
+    }
+
+    void construct(T* p) {::new(static_cast<void*>(p)) T;}
+    template<class U,class... Args>
+    void construct(U* p,Args&&... args) {::new(static_cast<void*>(p)) U(std::forward<Args>(args)...);}
+};
+}
+
+// IEEE binary16 bits. Ordinary size construction and growth retain zero
+// initialization. ForOverwrite is for producers that write every element.
+class Activation : public std::vector<uint16_t,detail::ActivationAllocator<uint16_t>> {
+    using Storage=std::vector<uint16_t,detail::ActivationAllocator<uint16_t>>;
+    struct Overwrite {};
+    Activation(size_t count,Overwrite):Storage(count) {}
+public:
+    using Storage::Storage;
+    using Storage::operator=;
+    using Storage::resize;
+    using Storage::emplace;
+    using Storage::emplace_back;
+
+    explicit Activation(size_t count,const allocator_type& alloc={})
+        :Storage(count,uint16_t{},alloc) {}
+    void resize(size_t count) {Storage::resize(count,uint16_t{});}
+    uint16_t& emplace_back() {return Storage::emplace_back(uint16_t{});}
+    iterator emplace(const_iterator pos) {return Storage::emplace(pos,uint16_t{});}
+    static Activation ForOverwrite(size_t count) {return Activation(count,Overwrite{});}
+};
 Activation HalfActivation(const std::vector<float>&);
 std::vector<float> FloatActivation(const Activation&);
 namespace cpu {
@@ -44,6 +95,8 @@ void TransposeU8(const uint8_t* src,uint8_t* dst,size_t rows,size_t columns);
 // Explicit parallel form for large Linear inputs; the four-argument KV path
 // stays inline to avoid dispatching workers for small attention snapshots.
 void TransposeU8(const uint8_t* src,uint8_t* dst,size_t rows,size_t columns,bool parallel);
+// Writes only the logical rows in each transposed row. Padding is untouched.
+void TransposeU8Strided(const uint8_t* src,uint8_t* dst,size_t rows,size_t columns,size_t dst_stride,bool parallel);
 // Bitwise out-of-place FP16 transpose with strides measured in uint16_t.
 // Source [rows][columns] -> destination [columns][rows]; padding is untouched.
 void TransposeFp16(const uint16_t* src,uint16_t* dst,size_t rows,size_t columns,
@@ -74,6 +127,9 @@ void DequantizePlanar(const int32_t*,size_t src_stride,float*,size_t channel_str
                       size_t rows,size_t columns,const float* row_scales,const float* column_scales);
 void AccumulateRow(const int32_t*,float*,size_t,float,const float*);
 void Norm(const uint16_t*,uint16_t*,size_t rows,size_t width,const float* weight,float epsilon);
+// Same FP32 reduction and FP16 boundary as Norm followed by QuantizeRow.
+// scratch has width elements and belongs to the calling row worker.
+float NormQuantizeRow(const uint16_t*,uint8_t*,size_t width,const float* weight,float epsilon,uint16_t* scratch);
 void LayerNorm(const uint16_t*,uint16_t*,size_t rows,size_t width,const float* weight,const float* bias,float epsilon);
 void Gelu(uint16_t*,size_t,bool exact=false);
 enum class UnaryActivation {Gelu, Silu, QuickGelu, GeluErf};
@@ -90,8 +146,17 @@ void Bias(uint16_t*,size_t rows,size_t width,const uint16_t*);
 void BiasNchw(uint16_t*,size_t batch,size_t channels,size_t spatial,const uint16_t*);
 void BiasGeluNchw(uint16_t*,size_t batch,size_t channels,size_t spatial,const uint16_t*);
 void Gate(uint16_t*,const uint16_t*,size_t,bool gelu);
+// Matches Gate then QuantizeRow for rows aligned to Gate's four-lane boundary.
+float GateQuantizeRow(const uint16_t*,const uint16_t*,uint8_t*,size_t,bool gelu,Activation& scratch);
+// Fuse an INT32 Up shard into an FP16 Gate row. The return value is the
+// absolute FP16 peak of this shard, before the full-row max reduction.
+uint16_t DequantizeSiluUp(const int32_t*,uint16_t*,size_t,float,const float*);
+// peak is the maximum magnitude in binary16 bits over the entire source row.
+float QuantizeRowWithPeak(const uint16_t*,uint8_t*,size_t,uint16_t peak);
 void SigmoidMul(uint16_t* value,const uint16_t* gate,size_t);
 void Rope(uint16_t*,size_t rows,size_t heads,size_t dim,bool neox,const float* cosine,const float* sine);
+// Rotate the first heads*dim elements of each row, leaving any tail intact.
+void RopeStrided(uint16_t*,size_t rows,size_t heads,size_t dim,size_t stride,bool neox,const float* cosine,const float* sine);
 // FP16 scores/probabilities; only one row of FP32 exp scratch per CPU worker.
 void Softmax(uint16_t*,size_t columns,size_t first,size_t valid,float scale,float cap,std::vector<float>& scratch);
 // Bit-equivalent to Softmax -> QuantizeRow, including FP16 probability rounding.

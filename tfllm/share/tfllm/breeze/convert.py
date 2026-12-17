@@ -71,10 +71,13 @@ def validate_source(directory, module):
     return config
 
 
-def convert(directory, output, dtype="q8_0", depth_dtype="preserve", backbone_dtype="preserve"):
+def convert(directory, output, dtype="q8_0", depth_dtype="preserve", backbone_dtype="preserve",
+            kv_cache_dtype="preserve"):
     precisions = {"q4_0", "q8_0", "f16", "f32"}
     if dtype not in precisions or any(p not in precisions | {"preserve"} for p in (depth_dtype, backbone_dtype)):
         raise ValueError("invalid Breeze export precision")
+    if kv_cache_dtype not in {"preserve", "fp16"}:
+        raise ValueError("invalid Breeze KV cache policy")
     directory, output = Path(directory).resolve(), Path(output).resolve()
     if output.exists():
         raise FileExistsError("Breeze output already exists: " + str(output))
@@ -143,6 +146,8 @@ def convert(directory, output, dtype="q8_0", depth_dtype="preserve", backbone_dt
     module.add = add
     try:
         module.write_metadata(writer, config)
+        if kv_cache_dtype == "fp16":
+            writer.add_string("tfllm.breeze.kv_cache_dtype", kv_cache_dtype)
         module.write_tokenizer(writer, directory)
         codec_config = tensors()
         convert_codec.codec_metadata(writer, codec_config)
@@ -160,7 +165,7 @@ def convert(directory, output, dtype="q8_0", depth_dtype="preserve", backbone_dt
         # Publish only a complete file, and never overwrite a racing exporter.
         os.link(temporary, output)
         return {"gguf": str(output), "quantization": dtype, "depth_quantization": depth_dtype, "backbone_quantization": backbone_dtype,
-                "tensors": dict(counts), "size_bytes": output.stat().st_size}
+                "kv_cache_dtype": kv_cache_dtype, "tensors": dict(counts), "size_bytes": output.stat().st_size}
     finally:
         writer.close()
         Path(temporary).unlink(missing_ok=True)
@@ -173,5 +178,7 @@ if __name__ == "__main__":
     parser.add_argument("--dtype", choices=["q4_0", "q8_0", "f16", "f32"], default="q8_0")
     parser.add_argument("--depth-dtype", choices=["preserve", "q4_0", "q8_0", "f16", "f32"], default="preserve")
     parser.add_argument("--backbone-dtype", choices=["preserve", "q4_0", "q8_0", "f16", "f32"], default="preserve")
+    parser.add_argument("--kv-cache-dtype", choices=["preserve", "fp16"], default="preserve")
     args = parser.parse_args()
-    print(json.dumps(convert(args.model_dir, args.output, args.dtype, args.depth_dtype, args.backbone_dtype)))
+    print(json.dumps(convert(args.model_dir, args.output, args.dtype, args.depth_dtype, args.backbone_dtype,
+                             args.kv_cache_dtype)))
