@@ -85,9 +85,19 @@ def build(family, checkpoint, *, provider="auto", task="image", config=None, enc
         cls = getattr(predictors, "SAM2ImagePredictor" if family == "sam2" else "EfficientTAMImagePredictor")
         return model, cls(model, **processor_opts), "official"
     if family == "sam3":
-        if task == "video":
-            raise ValueError("official SAM3 multi-GPU video predictor is CUDA-specific; this CPU/NPU adapter supports image/text/box prompts")
         builders = dependency("sam3.model_builder")
+        if task == "video":
+            from .sam3_video import adapt
+            if processor_opts:
+                raise ValueError("SAM3 video uses the model's own state API, without processor_options")
+            model = builders.build_sam3_video_model(
+                checkpoint_path=checkpoint, device="cpu", load_from_HF=False, compile=False, **options
+            ).cpu().eval()
+            # The official tracker enters an autocast context in its constructor.
+            context = getattr(model.tracker, "bf16_context", None)
+            if context is not None:
+                context.__exit__(None, None, None)
+            return model, adapt(model), "official"
         model = builders.build_sam3_image_model(checkpoint_path=checkpoint, device="cpu", load_from_HF=False,
                                                compile=False, **options).cpu().eval()
         cls = dependency("sam3.model.sam3_image_processor").Sam3Processor

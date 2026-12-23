@@ -31,7 +31,7 @@ def configure_prefill(args):
 
 def npu_jit_cache_dir(cache_dir, manifest):
     cache = Path(cache_dir).expanduser().resolve()
-    package = Path(manifest["package"]).resolve()
+    package = Path(manifest.get("package") or manifest["gguf"]).resolve()
     # Converted models already have a content/version-keyed cache directory.
     if package.parent.parent == cache:
         return str(package.parent / "npu-jit")
@@ -50,6 +50,8 @@ def main(profile_build=False):
     parser.add_argument("--model-source", choices=["huggingface", "modelscope"])
     parser.add_argument("--revision")
     parser.add_argument("--gguf-file", help="Select a GGUF download/model pattern, including all shards")
+    parser.add_argument("--memory-q4", action="store_true",
+                        help="Linux: use Q8_0 GGUF or Qwen3 block FP8, derive CPU Q4_0 in RAM and prefill from Q8")
     parser.add_argument("--cache-dir", default=os.environ.get("TFLLM_CACHE_DIR", "~/.cache/tfllm"))
     parser.add_argument("--backend", choices=["npu", "cpu"], default="npu", help="CPU is explicit host testing, never an automatic fallback")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.8)
@@ -124,6 +126,8 @@ def main(profile_build=False):
     signal.signal(signal.SIGTERM, interrupt)
     try:
         from . import tts
+        if args.memory_q4 and (args.command not in ("chat", "serve") or args.task == "tts" or tts.is_local_breeze(args.model)):
+            raise ValueError("--memory-q4 is for dense chat/serve models")
         if args.command == "speak" or args.task == "tts" or tts.is_local_breeze(args.model):
             return tts.run(args, profile_build)
         if args.text or args.instruction or args.output or args.ref_audio or args.ref_text:
@@ -178,7 +182,8 @@ def main(profile_build=False):
             audio_dependencies()
         print(f"TFLLM decode: weights={manifest['decode_quantization']} threads={args.threads} gguf={manifest['gguf']}",
               file=sys.stderr, flush=True)
-        engine_options = dict(package=manifest["package"], gguf=manifest["gguf"], backend=args.backend,
+        engine_options = dict(package=manifest.get("package", ""), gguf=manifest["gguf"], backend=args.backend,
+                                     memory_q4=manifest["decode_quantization"] == "q4_0_memory",
                                      npu_jit_warmup=args.command == "serve",
                                      context=args.context, threads=args.threads, max_sequences=args.max_num_seqs,
                                      kv_cache_type=args.kv_cache_type,

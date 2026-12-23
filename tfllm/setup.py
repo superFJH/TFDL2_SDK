@@ -116,7 +116,7 @@ setup(
     install_requires=["jinja2>=3.1,<4"],
     extras_require={"torch": ["torch>=2.4", "safetensors>=0.4"],
                     "vision": ["torch>=2.4", "torchvision", "numpy>=1.26,<2", "pillow>=10",
-                               "transformers>=5.19,<6", "opencv-python-headless>=4.8,<4.12"],
+                               "transformers>=5.19,<6", "opencv-python-headless>=4.8,<4.12", "scikit-image>=0.22"],
                     "audio": ["numpy>=1.26,<3", "soundfile>=0.13,<1", "scipy>=1.11,<2"],
                     "tts": ["numpy>=1.26,<3", "pyyaml>=6", "tqdm>=4.27", "huggingface-hub>=0.24,<2"]},
     python_requires=">=3.9",

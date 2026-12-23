@@ -161,13 +161,19 @@ def _patch_projection(state, module, path, kind, geometry):
             # BF16 bridge). FP32 is never narrowed merely to enter the NPU.
             execution_dtype = torch.float16 if dtype == torch.bfloat16 else dtype
             value = x if x.dtype == execution_dtype else x.to(execution_dtype)
-            y = packed(value, output_size=output_size) if kind == "conv_transpose2d" else packed(value)
+            bias = this.bias
+            if kind == "linear" and execution_dtype == dtype:
+                y = packed._project(value, bias)
+                bias = None
+            else:
+                y = packed(value, output_size=output_size) if kind == "conv_transpose2d" else packed(value)
             if y.dtype != dtype: y = y.to(dtype)
         state.report.record(path, "npu" if state.runtime.backend == "npu" else "cpu_reference")
-        if this.bias is None:
+        if bias is None:
             return y
-        bias = this.bias.to(y.dtype)
-        return y + (bias if kind == "linear" else bias[None, :, None, None])
+        bias = bias.to(y.dtype)
+        # The legacy BF16 bridge adds bias only after the output conversion.
+        return y.add_(bias) if kind == "linear" else y + bias[None, :, None, None]
     module.forward = types.MethodType(forward, module)
     state.undo.append(lambda: module.__dict__.pop("forward", None))
 

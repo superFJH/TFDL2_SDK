@@ -10,6 +10,8 @@
 namespace tfllm {
 constexpr uint64_t MaxModelParameters = 30000000000ULL;
 constexpr uint64_t MaxMoeModelParameters = 40000000000ULL;
+// Includes the n-gram table, all experts and vision, without raising dense limits.
+constexpr uint64_t MaxQwen4Parameters = 60000000000ULL;
 uint64_t ModelParameterLimit(const std::string& architecture);
 size_t CheckedMul(size_t a, size_t b);
 size_t RoundUp(size_t value, size_t alignment);
@@ -38,7 +40,8 @@ struct Config {
     bool IsRecurrent(size_t layer) const {return !recurrent_layers.empty() && recurrent_layers.at(layer)!=0;}
     uint32_t experts=0, experts_used=0, shared_intermediate=0;
     float expert_weights_scale=1;
-    bool IsHybrid() const {return architecture=="qwen35" || architecture=="qwen35moe";}
+    bool IsQwen4() const {return architecture=="qwen4exp";}
+    bool IsHybrid() const {return architecture=="qwen35" || architecture=="qwen35moe" || IsQwen4();}
     bool HasMoe() const {return experts!=0;}
     void Validate() const;
     size_t FirstKey(size_t layer, size_t visible) const;

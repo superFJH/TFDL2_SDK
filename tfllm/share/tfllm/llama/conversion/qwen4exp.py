@@ -13,7 +13,7 @@ from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
 from .qwen3vl import Qwen3VLVisionModel
 
 
-@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM", "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM")
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     """Qwen3.8-Flash-Next.
@@ -34,6 +34,26 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         # only the shard names, so the table itself is never held
         self._ple_shards: dict[int, str] = {}
         self._ple_row_dim: int | None = None
+
+    def set_vocab(self):
+        original = self.dir_model
+        compat = original / "tokenizer-compat"
+        if not (original / "tokenizer.json").is_file() and (compat / "tokenizer.json").is_file():
+            self.dir_model = compat
+        try:
+            super().set_vocab()
+        finally:
+            self.dir_model = original
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        import json
+        kind = super().get_vocab_base_pre(tokenizer)
+        path = self.dir_model / "tokenizer.json"
+        if kind == "qwen35" and path.is_file():
+            with path.open(encoding="utf-8") as f:
+                if json.load(f).get("model", {}).get("ignore_merges"):
+                    return "qwen4"
+        return kind
 
     def _read_hash_constants(self, suffix: str) -> list[int]:
         """Read an int64 PLE constant straight from the checkpoint.
@@ -64,7 +84,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         ratio = hp["indexer_compress_ratio"]
         layer_types = hp["layer_types"]
         self.gguf_writer.add_attention_compress_ratios(
-            [ratio if layer_types[i] == "full_attention" else 0 for i in range(n_layer)]
+            [0 if layer_types[i] == "linear_attention" else ratio for i in range(n_layer)]
         )
 
         # ple_layer_ids is 1-based in the HF config; empty means no n-gram table,
@@ -189,7 +209,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             )
 
 
-@ModelBase.register("Qwen4ExpForConditionalGeneration")
+@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration")
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpVisionModel(Qwen3VLVisionModel):
     """The vision tower is an unmodified Qwen3-VL ViT."""

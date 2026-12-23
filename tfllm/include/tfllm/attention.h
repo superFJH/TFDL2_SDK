@@ -19,6 +19,9 @@ void RunFastAttentionHead(Linear&,Fp32InputView,Fp32InputView,Fp32InputView,Fp32
                           AttentionMask,const std::shared_ptr<AttentionWorkspaceScope>& = {});
 void RunFastAttentionHead(Linear&,Fp16InputView,Fp16InputView,Fp16InputView,Fp16OutputView,
                           AttentionMask,const std::shared_ptr<AttentionWorkspaceScope>& = {});
+// SAM3 tracker: contiguous [B,1,Q,256], [B,1,K,256], dense, unmasked.
+void RunSam3MemoryFp32(Linear&,const float*,const float*,const float*,float*,
+                       size_t batch,size_t queries,size_t keys);
 void RunFastWindowAttention(Linear&,const float*,const float*,const float*,float*,
                            size_t jobs,size_t queries,size_t keys,size_t dim,size_t heads,float,const size_t*);
 void RunFastWindowAttention(Linear&,const uint16_t*,const uint16_t*,const uint16_t*,uint16_t*,

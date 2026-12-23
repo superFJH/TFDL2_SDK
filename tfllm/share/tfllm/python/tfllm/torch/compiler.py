@@ -94,7 +94,12 @@ class CompilerBackend:
             except (Unsupported, NotImplementedError) as error:
                 return state.fallback(path, str(error), original)
             with torch.autocast('cpu', enabled=False):
-                y = packed(x if x.dtype == dtype else x.to(dtype))
+                value = x if x.dtype == dtype else x.to(dtype)
+                if kind == 'linear' and bias is not None and bias.shape == (packed.out_features,):
+                    y = packed._project(value, bias)
+                    bias = None
+                else:
+                    y = packed(value)
             state.report.record(path, 'npu' if state.runtime.backend == 'npu' else 'cpu_reference')
             if bias is None:return y
             bias = bias.to(y.dtype)

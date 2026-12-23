@@ -31,11 +31,16 @@ public:
     // are combined at step boundaries; native prefill writes its own stream.
     // threads is the TOTAL decode budget, independent of sequences. Waiting
     // to coalesce a batch is bounded; no request waits for a slow peer.
-    // Experimental qwen35 uses private contexts per sequence for recurrent
+    // Qwen3.5 and Qwen4 use private contexts per sequence for recurrent
     // cells; threads is per context and decode jobs are not coalesced yet.
     std::vector<LlamaComponents> CreateBatchContexts(size_t capacity, size_t sequences,
                                                     int threads = 4, unsigned batch_wait_us = 200,
                                                     LlamaKvType kv_type=LlamaKvType::Auto) const;
+    // Supplying a scheduler allows opt-in Qwen4 prefill offload. The
+    // regular overload and single-token decoding retain the GGUF graph.
+    std::vector<LlamaComponents> CreateBatchContexts(size_t capacity, size_t sequences,
+                                                    int threads, unsigned batch_wait_us, LlamaKvType kv_type,
+                                                    std::shared_ptr<Linear> qwen4_linear) const;
     std::vector<int32_t> Tokenize(const std::string& text, bool add_special = true) const;
     std::string Piece(int32_t token, bool special = false) const;
     bool IsEnd(int32_t token) const;
@@ -72,6 +77,13 @@ LlamaComponents CreateLlama(const std::string& gguf, const Config& config,
 // Stable content identity of the source GGUF. Used by conversion and binding
 // to reject a same-shaped but different model. Not a cryptographic signature.
 std::string GgufIdentity(const std::string& path);
+// Linux opt-in. Only the original Q8_0 GGUF is persistent. All contexts
+// share this pair, including the CPU's repacked Q4_0 weights and vocabulary.
+struct MemoryQ4Model {
+    std::shared_ptr<Model> prefill;
+    std::unique_ptr<LlamaModel> decode;
+};
+MemoryQ4Model LoadQ8WithMemoryQ4(const std::string& source);
 // Streams supported dense models into native packages. Others produce an
 // explicit llama fallback manifest referencing the unchanged source GGUF.
 // If decode_q4_if_bf16 is set, floating BF16 input additionally produces a

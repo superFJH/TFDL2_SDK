@@ -40,7 +40,9 @@ class VisionSession:
             if self._closed:
                 raise RuntimeError("vision session is closed")
             state = self.model._tfllm_optimization
-            scope=contextlib.nullcontext() if getattr(state,'vision_module_attention',False) and not getattr(self.runtime,'attention_fast',False) else _SDPAMode(AttentionRoute(state,self.family+'.sdpa'))
+            local_routes = getattr(state, "sam3_video", False) or (
+                getattr(state, "vision_module_attention", False) and not getattr(self.runtime, "attention_fast", False))
+            scope = contextlib.nullcontext() if local_routes else _SDPAMode(AttentionRoute(state, self.family+'.sdpa'))
             active=getattr(state,'vision_attention_context',None)
             token=active.set(True) if active is not None else None
             try:
@@ -203,7 +205,7 @@ class VisionSession:
 
 
 def attach(model, *, family, runtime, processor=None, provider="official", task="image", strict=False,
-           activation_policy="auto", predicate=None):
+           activation_policy="auto", predicate=None, video_policy=None):
     """Attach an existing CPU/eval model; keep FP32 weights and official state.
 
     strict applies to recognized projection/attention routes. Other model
@@ -218,6 +220,13 @@ def attach(model, *, family, runtime, processor=None, provider="official", task=
         raise ValueError("disable torch.compile before attach; vision loaders disable compile_image_encoder automatically")
     if provider not in {"official", "transformers"} or task not in {"image", "video", "depth"}:
         raise ValueError("invalid provider or task")
+    if family == "sam3" and task == "video" and provider == "official":
+        from .sam3_routes import install
+        policy = video_policy if video_policy is not None else ("torch" if runtime.backend == "cpu" else "full")
+        install(model, runtime, policy, strict, predicate)
+        return VisionSession(model, family, runtime, processor, provider, task)
+    if video_policy is not None:
+        raise ValueError("video_policy is specific to official SAM3 video")
     def projection_filter(path, module):
         if predicate is not None and not predicate(path,module):return False
         # DA3 explicitly computes camera geometry in FP32. Its small pose/FOV
@@ -245,15 +254,21 @@ def attach(model, *, family, runtime, processor=None, provider="official", task=
         raise
 
 
-def load(family, checkpoint, *, runtime=None, backend="npu", chip=0, strict=False, activation_policy="auto", predicate=None, **options):
+def load(family, checkpoint, *, runtime=None, backend="npu", chip=0, strict=False, activation_policy="auto",
+         predicate=None, video_policy=None, **options):
     """Load official/HF local weights, then attach TFLLM. Downloads are opt-in."""
     model, processor, provider = build(family, checkpoint, **options)
     owns_runtime = runtime is None
     if owns_runtime:
-        runtime = NpuRuntime(backend=backend, chip=chip)
+        params = {}
+        if family_name(family) == "sam3" and options.get("task") == "video" and backend == "npu":
+            params.update(attention_fast=True, attention_fuse_workers=32, attention_score_mib=16,
+                          memory_fraction=.125)
+        runtime = NpuRuntime(backend=backend, chip=chip, **params)
     try:
         session = attach(model, family=family, runtime=runtime, processor=processor, provider=provider,
-                         task=options.get("task", "image"), strict=strict, activation_policy=activation_policy, predicate=predicate)
+                         task=options.get("task", "image"), strict=strict, activation_policy=activation_policy,
+                         predicate=predicate, video_policy=video_policy)
         session._owns_runtime = owns_runtime
         return session
     except Exception:

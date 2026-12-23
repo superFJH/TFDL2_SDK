@@ -87,6 +87,9 @@ struct AttentionMask {
     // Native language attention permits regrouping rows by visible key end.
     // Vision and external callers keep their original execution order.
     bool allow_key_prefix=false;
+    // Optional per-query FP32 log partition for dense split-KV attention.
+    // The storage is borrowed for the duration of this head's synchronous call.
+    float* row_logsumexp=nullptr;
 };
 // Snapshot shared by projections with the same input. Does not own NPU memory.
 QuantizedInput QuantizeInput(Fp16InputView);

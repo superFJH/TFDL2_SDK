@@ -139,6 +139,8 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "TFLLMLocateText": "tfllm_dense",
     "MiniCPMV4_7ForConditionalGeneration": "tfllm_minicpm",
     "TFLLMLocateText": "tfllm_dense",
+    "MiniCPMV4_7ForConditionalGeneration": "tfllm_minicpm",
+    "TFLLMLocateText": "tfllm_dense",
     "TFLLMPaddleText": "tfllm_ocr",
     "AfmoeForCausalLM": "afmoe",
     "LagunaForCausalLM": "laguna",
@@ -361,6 +363,8 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "Qwen3_5ForConditionalGeneration": "qwen",
     "Qwen3_5MoeForCausalLM": "qwen",
     "Qwen3_5MoeForConditionalGeneration": "qwen",
+    "Qwen4MoeForCausalLM": "qwen4exp",
+    "Qwen4MoeForConditionalGeneration": "qwen4exp",
     "Qwen4ExpForCausalLM": "qwen4exp",
     "Qwen4ExpForConditionalGeneration": "qwen4exp",
     "RND1": "qwen",
@@ -408,6 +412,8 @@ TEXT_MODEL_MAP: dict[str, str] = {
 
 
 MMPROJ_MODEL_MAP: dict[str, str] = {
+    "MiniCPMV4_7ForConditionalGeneration": "tfllm_minicpm",
+    "TFLLMDenseVision": "tfllm_dense",
     "MiniCPMV4_7ForConditionalGeneration": "tfllm_minicpm",
     "TFLLMDenseVision": "tfllm_dense",
     "MiniCPMV4_7ForConditionalGeneration": "tfllm_minicpm",
@@ -587,6 +593,7 @@ MMPROJ_MODEL_MAP: dict[str, str] = {
     "Qwen3VLMoeForConditionalGeneration": "qwen3vl",
     "Qwen3_5ForConditionalGeneration": "qwen3vl",
     "Qwen3_5MoeForConditionalGeneration": "qwen3vl",
+    "Qwen4MoeForConditionalGeneration": "qwen4exp",
     "Qwen4ExpForConditionalGeneration": "qwen4exp",
     "RADIOModel": "nemotron",
     "Sarashina2VisionForCausalLM": "sarashina2",

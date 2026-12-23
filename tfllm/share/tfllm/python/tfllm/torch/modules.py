@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .runtime import _tensor, _attention_tensors, _attention_geometry, _fused_scale, _linear_fp32, _module_autocast
+from .runtime import _tensor, _attention_tensors, _attention_geometry, _fused_scale, _module_autocast
 
 
 class _PackedModule(nn.Module):
@@ -77,19 +77,21 @@ class NpuLinear(_PackedModule):
 
     def forward(self, x):
         x, = _module_autocast(_tensor(x, contiguous=False))
+        return self._project(x, self.bias)
+
+    def _project(self, x, bias):
+        # optimize() and make_backend() share packed weights, but biases can
+        # differ between tied layers and can be updated independently.
         if x.ndim < 1 or x.shape[-1] != self.in_features:
             raise ValueError("Linear input feature count differs from weight")
         packed = self.prepare()  # Retain through completion even during reload.
-        y = self.runtime.linear(x, packed, self.out_features)
-        return y if self.bias is None else y + self.bias.to(y.dtype)
+        return self.runtime.linear(x, packed, self.out_features, None if bias is None else bias.to(x.dtype))
 
     def forward_fp32(self, x):
         """Explicit alias for direct FP32 input quantization and FP32 output."""
-        if x.ndim < 1 or x.shape[-1] != self.in_features:
-            raise ValueError("Linear input feature count differs from weight")
-        packed = self.prepare()
-        y = _linear_fp32(x, self.runtime.id, packed.handle, self.out_features)
-        return y if self.bias is None else y + self.bias.to(y.dtype)
+        if x.device.type != "cpu" or x.dtype != torch.float32:
+            raise TypeError("FP32 Linear bridge expects CPU float32")
+        return self._project(x, self.bias)
 
 
 class NpuFc(NpuLinear):
@@ -123,31 +125,44 @@ def _pair(value):
 
 
 class NpuConv2d(_PackedModule):
-    """1x1 uses NCHW per-pixel symmetric quantization; spatial uses native Conv or GEMM."""
-    def __init__(self, weight, bias=None, *, stride=1, padding=0, dilation=1, groups=1, runtime):
+    """Native NCHW convolution or explicit patch-wise GEMM, selectable per layer."""
+    def __init__(self, weight, bias=None, *, stride=1, padding=0, dilation=1, groups=1, runtime,
+                 implementation=None):
         if weight.ndim != 4 or min(weight.shape) <= 0:
             raise ValueError("Conv2d weight must be nonempty OIHW")
         stride, padding, dilation = _pair(stride), _pair(padding), _pair(dilation)
-        if groups != 1 or dilation != (1, 1):
-            raise NotImplementedError("native Conv2d currently supports groups=1, dilation=1")
-        if stride[0] != stride[1] or not 0 < stride[0] < 8 or min(padding) < 0 or max(padding) >= 8:
-            raise NotImplementedError("native Conv2d requires equal strides 1..7 and padding 0..7")
-        self.stride, self.padding = stride, padding
+        if groups != 1:
+            raise NotImplementedError("Conv2d requires groups=1")
+        if min(stride + dilation) <= 0 or min(padding) < 0:
+            raise ValueError("Conv2d requires positive stride/dilation and nonnegative padding")
+        self.stride, self.padding, self.dilation = stride, padding, dilation
         self.out_channels, self.in_channels, kh, kw = weight.shape
-        self.kernel_size, self.pointwise = (kh, kw), (kh, kw) == (1, 1)
-        self.spatial_implementation = getattr(runtime, "spatial_convolution", "native")
-        reduction_limit = (2**31-1)//(255*255) if (kh, kw) == (3, 3) else 4608
-        if not self.pointwise and (max(kh, kw) >= 8 or self.in_channels * kh * kw > reduction_limit):
-            raise NotImplementedError("native Conv2d requires kernels 1..7; 3x3 Cin*Kh*Kw <=33025 (INT32 accumulator headroom), other kernels <=4608")
+        self.kernel_size = (kh, kw)
+        if implementation is None:
+            implementation = getattr(runtime, "spatial_convolution", "native")
+        if implementation not in ("native", "gemm"):
+            raise ValueError("Conv2d implementation must be native or gemm")
+        self.spatial_implementation = implementation
+        # Keep the existing native pointwise route when it can represent the geometry.
+        native_stride = stride[0] == stride[1] and stride[0] < 8 and max(padding) < 8
+        self.pointwise = (kh, kw) == (1, 1) and native_stride and dilation == (1, 1)
+        if implementation == "native":
+            if dilation != (1, 1):
+                raise NotImplementedError("native Conv2d requires dilation=1")
+            if not native_stride:
+                raise NotImplementedError("native Conv2d requires equal strides 1..7 and padding 0..7")
+            reduction_limit = (2**31-1)//(255*255) if (kh, kw) == (3, 3) else 4608
+            if not self.pointwise and (max(kh, kw) >= 8 or self.in_channels * kh * kw > reduction_limit):
+                raise NotImplementedError("native Conv2d requires kernels 1..7; 3x3 Cin*Kh*Kw <=33025 (INT32 accumulator headroom), other kernels <=4608")
         super().__init__(weight, bias, runtime)
         self.prepare()
 
     @classmethod
-    def from_conv2d(cls, module, *, runtime):
+    def from_conv2d(cls, module, *, runtime, implementation=None):
         if type(module) is not nn.Conv2d or module.padding_mode != "zeros" or isinstance(module.padding, str):
             raise NotImplementedError("from_conv2d requires plain Conv2d with numeric zero padding")
         return cls(module.weight, module.bias, stride=module.stride, padding=module.padding,
-                   dilation=module.dilation, groups=module.groups, runtime=runtime)
+                   dilation=module.dilation, groups=module.groups, runtime=runtime, implementation=implementation)
 
     def _pack(self):
         if self.pointwise or self.spatial_implementation == "gemm":
@@ -166,30 +181,39 @@ class NpuConv2d(_PackedModule):
             raise ValueError("Conv2d expects nonempty NCHW with matching input channels")
         h, w = x.shape[-2:]
         ph, pw = self.padding
-        oh = (h + 2 * ph - self.kernel_size[0]) // self.stride[0] + 1
-        ow = (w + 2 * pw - self.kernel_size[1]) // self.stride[1] + 1
+        dh, dw = self.dilation
+        kh, kw = self.kernel_size
+        eh, ew = (kh - 1) * dh + 1, (kw - 1) * dw + 1
+        oh = (h + 2 * ph - eh) // self.stride[0] + 1
+        ow = (w + 2 * pw - ew) // self.stride[1] + 1
         if min(oh, ow) <= 0:
             raise ValueError("Conv2d output has nonpositive size")
         packed = self.prepare()
         if self.pointwise:
             y = self.runtime.pointwise(x, packed, self.out_channels, self.stride[0], self.padding)
         elif self.spatial_implementation == "gemm":
-            # Materialize only a band of output rows. Padding once preserves
-            # the exact official convolution coordinates at every tile boundary.
+            # Tensor.unfold is a view. Pack once in OIHW reduction order, without
+            # first allocating a full [N, C*Kh*Kw, L] im2col tensor.
             padded = F.pad(x, (pw, pw, ph, ph)) if ph or pw else x
+            windows = padded.unfold(2, eh, self.stride[0]).unfold(3, ew, self.stride[1])
+            windows = windows[..., ::dh, ::dw].permute(0, 2, 3, 1, 4, 5)
+            # Patch embeddings have no overlap. Bound packing to 16 MiB, keep
+            # the projected data in token order for the following ViT permute.
+            if (eh, ew) == self.stride and windows.numel() * x.element_size() <= 16 * 1024**2:
+                patches = windows.contiguous().flatten(3)
+                result = self.runtime.linear(patches, packed, self.out_channels)
+                if self.bias is not None:
+                    result.add_(self.bias.to(x.dtype))
+                return result.permute(0, 3, 1, 2)
             y = x.new_empty((x.shape[0], self.out_channels, oh, ow))
-            rows_per_tile = max(1, 1024 // ow)
-            kh, kw = self.kernel_size
+            max_patches = min(1024, (16 * 1024**2) // (self.in_channels * kh * kw * x.element_size()))
+            rows_per_tile = max(1, max_patches // ow)
             for batch in range(x.shape[0]):
                 for first in range(0, oh, rows_per_tile):
                     last = min(oh, first + rows_per_tile)
-                    begin = first * self.stride[0]
-                    end = (last - 1) * self.stride[0] + kh
-                    band = padded[batch:batch+1, :, begin:end, :]
-                    patches = F.unfold(band, (kh, kw), stride=self.stride).transpose(1, 2).contiguous()
+                    patches = windows[batch, first:last].contiguous().flatten(2)
                     result = self.runtime.linear(patches, packed, self.out_channels)
-                    y[batch:batch+1, :, first:last, :] = result.transpose(1, 2).reshape(
-                        1, self.out_channels, last-first, ow)
+                    y[batch, :, first:last, :] = result.permute(2, 0, 1)
         else:
             y = self.runtime.conv(x, packed, self.out_channels, oh, ow)
         return y if self.bias is None else y + self.bias.to(y.dtype)[None, :, None, None]

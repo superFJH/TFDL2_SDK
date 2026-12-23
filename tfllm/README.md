@@ -1,5 +1,7 @@
 # TFLLM
 
+[Qwen4-35B-A3B 使用说明](QWEN4.md)涵盖分片 GGUF、浮点 HF 导入、CPU 解码、NPU 视觉及两个显式开启的语言 prefill 实验。
+
 Breeze-TTS-2 的 Q8 GGUF / 原始 HF 导入、`speak`、语音 HTTP 接口和分阶段 NPU Linear 接入见 [语音合成](TTS.md)。
 
 MiniCPM-V 4.7 35B-A3B 的原生 MoE、视觉压缩、canvas MRoPE 与 CPU decode 接力见 [MiniCPM-V 4.7](MINICPM_V47.md)。
@@ -159,12 +161,30 @@ tfllm chat Qwen/Qwen3-VL-4B-Instruct --model-source modelscope --image /images/e
 `--gguf-file 'model-Q4_K_M*.gguf'` 可选择仓库内指定量化版本并下载其全部分片；多个 GGUF 版本不会凭文件排序任意挑选。
 `--revision` 固定仓库版本。下载复用 provider 自己的缓存；本地目录不访问下载 provider。
 
-首次自动执行 HF → 浮点 GGUF → 原生 UINT8 包；已有 GGUF 直接进入第二步。转换使用 `--require-native`，不支持的架构/配置直接报错，禁止生成整模型 CPU 回退包。
+默认首次自动执行 HF → 浮点 GGUF → 原生 UINT8 包；已有 GGUF 直接进入第二步。转换使用 `--require-native`，不支持的架构/配置直接报错，禁止生成整模型 CPU 回退包。
 对于未量化的 BF16 源模型以及 Qwen3-ASR 的浮点语言源模型，首次导入还通过内置 llama 量化 API 生成 CPU decode 专用 `decode-q4_0.gguf`，`serve/chat/transcribe` 自动加载它，无需增加启动参数或单独安装 `llama-quantize`。NPU UINT8 权重直接从原始浮点 source GGUF 生成；两份文件的内容身份写入模型包，运行时只接受原始 GGUF 或对应的 decode GGUF，不能混用另一模型。默认选择 Q4_0（32 个权重一组），使用 llama 的量化与 CPU 重排实现，norm/bias 和不满足分块条件的张量采用 upstream 的浮点保留/回退，不能理解为所有张量都只有 4 bit。共享 KV 默认采用 Q8_0（head_dim 可被 32 整除时），与 decode 权重量化类型独立。
-普通语言/视觉模型的 F16/F32 GGUF 以及已经量化的 GGUF 保持原有 decode 格式（包括混合低比特/BF16 的 GGUF）；Qwen3-ASR 的 F16/F32/BF16 浮点 decoder 均自动生成配对 Q4_0。本策略也适用于直接输入未量化 GGUF 及其分片。mmproj 独立导入原生视觉/音频编码路径，不生成 CPU decode 副本。ASR 默认 NPU 路径为 W8A8 音频、W8A8 语言 prefill、W4 llama CPU decode，详见 [ASR.md](ASR.md)。启动打印 `TFLLM decode: weights=q4_0 threads=... gguf=...`，用于确认选中的 decode 文件。Q4_0 会带来额外量化误差，实际模型需复测精度与速度。
+未指定 `--memory-q4` 时，普通语言/视觉模型的 F16/F32 GGUF 以及已经量化的 GGUF 保持原有 decode 格式（包括混合低比特/BF16 的 GGUF）；Qwen3-ASR 的 F16/F32/BF16 浮点 decoder 均自动生成配对 Q4_0。本策略也适用于直接输入未量化 GGUF 及其分片。mmproj 独立导入原生视觉/音频编码路径，不生成 CPU decode 副本。ASR 默认 NPU 路径为 W8A8 音频、W8A8 语言 prefill、W4 llama CPU decode，详见 [ASR.md](ASR.md)。启动打印 `TFLLM decode: weights=q4_0 threads=... gguf=...`，用于确认选中的 decode 文件。Q4_0 会带来额外量化误差，实际模型需复测精度与速度。
 下表支持的 HF 多模态结构可直接传完整 snapshot 路径（包括 `.cache/huggingface/hub/.../snapshots/...`）。默认 `--mmproj auto`：有 `preprocessor_config.json` 或 `processor_config.json` 时，固定版转换器分别提取语言 GGUF 和视觉 mmproj GGUF，后者随缓存一起保存；原版 `InternVLChatModel` 没有 processor JSON 时采用其 ImageNet 归一化默认值。不修改下载目录，也不执行下载模型附带的 Python 代码。已下载的语言 GGUF 会自动发现同目录唯一的 `mmproj*.gguf`，有多个时必须指定 `--mmproj FILE`。`--mmproj none` 仅启用文本。图像模式启动显示 `modalities=text,image`；Qwen3-VL 配套视觉模型另显示 `video`。
-浮点 safetensors 导入在读取权重前检查分片、dtype、参数量（不超过 30B）；AWQ/GPTQ/FP8 等量化 safetensors 暂不接受，可以使用当前支持的量化 GGUF。
+浮点 safetensors 导入在读取权重前检查分片、dtype、参数量（不超过 30B）；默认导入不接受 AWQ、GPTQ、FP8 等量化 safetensors。下文介绍可显式开启的 Qwen3 FP8 路径。
 GGUF 的 Q4/Q8/K-quant 先解码，再重新量化成 NPU UINT8 权重，因此存在额外量化误差及磁盘/内存开销，不等同于 NPU 直接执行 Q4。
+
+#### 单份 Q8 权重和内存 Q4 decode
+
+在 Linux 上，`chat` 和 `serve` 增加 `--memory-q4` 后可直接使用 Q8_0 GGUF。已有模型只读打开，不生成原生 `.weights` 包或持久化 Q4 文件。所有会话共享一套 prefill 和 decode 权重。每次启动会重新准备内存中的权重，适合常驻服务。
+
+```bash
+tfllm chat /models/Qwen3-8B-Q8_0.gguf --memory-q4 --threads 32
+tfllm serve /models/Qwen3-8B-FP8 --memory-q4 --cache-dir /models/tfllm-cache --threads 32
+# 仓库中同时提供多个量化版本时，选择一套 Q8_0 文件
+tfllm chat "$REPO_ID" --gguf-file '*Q8_0*.gguf' --memory-q4
+```
+
+- 现成的 GGUF 可传单文件或首个分片。加载器检查所有分片和投影权重类型，支持原生 dense `qwen3`、`qwen2`、`llama`、`qwen3vl` 和 `qwen2vl` 结构。需使用分立的 Q/K/V 与 Gate/Up/Down，量化投影须为 Q8_0。视觉模型仍需原有 mmproj。本次大模型验收使用纯文本 Qwen3-8B。
+- Transformers FP8 入口支持 `Qwen3ForCausalLM` 的动态 E4M3、128×128 分块和配对的 `weight_scale_inv`。可传已有目录或仓库 ID。首次用随附转换器导出 `source.gguf`，缓存中只有一份 Q8_0 权重和清单。源 FP8 目录或下载缓存仍保留。单文件部署可只复制 `source.gguf`，再传文件路径和 `--memory-q4`。
+- 两个分支均从 Q8_0 读取。prefill 沿用 TFLLM 每输出通道一个倍率的 UINT8 投影、FP16 embedding 和原有敏感张量精度。CPU 分支用 llama.cpp 将 Q8_0 按 32 项重新量化成 Q4_0，并在 Linux 匿名内存文件中完成加载和 CPU 重排。系统需要可用的 `memfd_create` 与 `/proc/self/fd`。启动日志显示 `weights=q4_0_memory`。KV 仍由 `--kv-cache-type` 单独控制。
+- 源 FP8 到 Q8_0、Q8_0 到每通道 W8、Q8_0 到 Q4_0 都可能引入舍入误差。省下的是持久化模型空间。运行时要为 W8、Q4、转换临时区、NPU 权重和 KV 分别留出空间。C++ 入口为 [LoadQ8WithMemoryQ4](adapters/llama/memory_q4.cpp)。
+
+#### 导入缓存
 
 转换缓存默认 `~/.cache/tfllm`，可用 `--cache-dir` 或 `TFLLM_CACHE_DIR` 修改。缓存区与来源目录分离，使用进程锁、源文件身份/变更信息、转换器版本和临时目录原子发布；重复启动不重新转换。
 HF 缓存目录包含 `source.gguf`、`model.tfllm`、`model.weights`、`model.commands`、`manifest.json`，图像模式还有 `mmproj.gguf`，可以把整个目录复制到板端直接启动，无需保留原 HF 目录。GGUF 输入若保留原 decode 格式，缓存引用原 GGUF，必须保留源文件全部分片。

@@ -8,13 +8,13 @@
 |---|---|---|
 | `sam` | 官方 `.pth` + `vit_b/vit_l/vit_h`；本地 HF 目录 | 图像点/框提示，缓存 image embeddings |
 | `sam2` | 官方 `.pt` + model config（含 2.1）；本地 HF 目录 | 图像提示；官方 provider 的视频状态/传播 |
-| `sam3` | 官方 checkpoint + tokenizer 资源；本地 HF 目录 | 图像文字提示；官方 processor 的几何提示 |
+| `sam3` | 官方 checkpoint + tokenizer 资源；本地 HF 目录 | 图片文字和几何提示，官方 SAM3 基础版还支持视频检测和追踪 |
 | `efficienttam` | 官方 `.pt` + model config | 图像提示、视频状态/传播 |
 | `depth-anything` | 本地 HF V1 目录；或 `attach` 已加载的官方模型 | 相对深度 |
 | `depth-anything-v2` | 官方 `.pth` + encoder；本地 HF V2/metric 目录 | 深度图，保留 checkpoint 的 relative/metric 语义 |
 | `depth-anything-v3` | 官方本地模型目录 | 单图/多视图 `inference`，保留深度、置信度和相机结果 |
 
-SAM3 官方 multi-GPU 视频 predictor 依赖 CUDA，当前加载器明确拒绝该入口。
+SAM3 视频使用官方 `build_sam3_video_model` 的单进程路径，保留检测器、追踪器和时序消歧。支持 CPU 与 NPU40T。SAM3.1 multiplex 和多 GPU 调度不在此入口内。
 V3 的多视图推理不是 SAM 的时序目标跟踪，也不保证所有 Gaussian Splatting/export 分支适合 CPU。
 其它 SAM 衍生架构不自动视为上述模型；不能仅凭名称判定兼容。
 
@@ -150,6 +150,46 @@ session 不关闭外部传入的 runtime；`load` 创建的 runtime 在 session.
 关闭后恢复原 forward；原 Parameter、state_dict 和共享权重不被替换。
 加载权重需在 inference_mode 外进行；`attach` 要求未经过 torch.compile 的 CPU/eval 模型。
 SAM2/EfficientTAM 加载器会显式关闭 config 中的 `compile_image_encoder`，避免与 TFLLM 路由叠加。
+
+## SAM3 视频检测和追踪
+
+安装与 `sam3.pt` 对应的官方 SAM3 源码及依赖，包含词表、TorchVision、OpenCV 和用于 CPU 连通域分析的 scikit-image。使用同一版本的 TFLLM Python 和 Torch 动态库，在单进程下运行。官方模型使用 1008 输入，检测和追踪共享同一帧的 ViT 主干，各自使用独立的特征金字塔。默认保留每帧检测、新目标加入、轨迹关联、记忆更新和原版 15 帧输出缓冲。首帧提示立即返回预览，正式传播时请使用生成器返回的首帧结果。
+
+```python
+import torch
+from tfllm.vision import load
+
+torch.set_num_threads(40)
+with load("sam3", "/models/sam3.pt", task="video", provider="official",
+          backend="npu", video_policy="full",
+          model_options={"bpe_path": "/models/bpe_simple_vocab_16e6.txt.gz"}) as sam:
+    state = sam.init_state(resource_path="clip.mp4", frame_limit=18)
+    sam.add_prompt(inference_state=state, frame_idx=0, text_str="person")
+    for index, out in sam.propagate_in_video(state, start_frame_idx=0):
+        print(index, out["out_obj_ids"], out["out_boxes_xywh"], out["out_binary_masks"].shape)
+    print(sam.report.to_dict()["calls"])
+```
+
+命令行示例使用相同入口。
+
+```sh
+TFLLM_CPU_THREADS=8 python3 -m tfllm.vision track --family sam3 \
+  --checkpoint /models/sam3.pt --bpe /models/bpe_simple_vocab_16e6.txt.gz \
+  --video clip.mp4 --text person --frames 18 --threads 40 \
+  --backend npu --video-policy full --output tracks.npz --report tracks.json
+```
+
+输入可用视频、按数字命名的图片目录，Python 也可直接传入 PIL 图像列表。OpenCV 解码后走官方 PIL 归一化，避免部分上游版本直接对 0–255 RGB 减均值。输入按片段预载，`frame_limit` 或 `--frames` 控制解码上限。省略时加载全部帧，长视频请留意主机内存。片段长度参与官方时序位置编码，对照时应保持一致。
+
+NPZ 每帧使用 `frame_000000_` 等前缀，后接 `out_obj_ids`、`out_probs`、`out_boxes_xywh` 和 `out_binary_masks`。框为归一化左上角坐标与宽高，掩码为原图尺度的布尔数组。JSON 记录每帧结果和实际路由次数。计时从首帧提示开始，包含时序缓冲，排除模型加载、输入预载和逐帧压缩写入。
+
+| 配置 | 执行方式 |
+|---|---|
+| `backend="cpu"` | 默认 `torch`，原版 FP32 算子对照，保留官方缓存格式 |
+| `backend="npu", video_policy="detector"` | 视觉主干、检测金字塔、文本 MLP 和图文融合加速，追踪分支用 Torch |
+| `backend="npu", video_policy="full"` | 视频默认 NPU 路径，同时启用追踪金字塔、长记忆注意力、记忆写入投影和选定的掩码卷积 |
+
+传入自建 NPU runtime 时启用 `attention_fast=True`。使用 `load` 时会自动配置。该视频入口只对指定模块和形状做路由，CPU 保留 RoPE、归一化、小矩阵、带掩码的短注意力、连通域与目标管理。旧库缺少长记忆入口时，非严格模式记录回退，严格模式报错。运行时设备错误直接上报。官方图像模型和 SAM2、EfficientTAM 沿用各自的接口。
 
 ## 精度与覆盖
 

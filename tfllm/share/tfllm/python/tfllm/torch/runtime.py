@@ -123,12 +123,21 @@ def _library(path):
         lib.tfllm_torch_external_dtypes.restype, lib.tfllm_torch_external_dtypes.argtypes = C.c_int, []
     if hasattr(lib, "tfllm_torch_linear_fp32"):
         lib.tfllm_torch_linear_fp32.restype, lib.tfllm_torch_linear_fp32.argtypes = signatures["linear"]
+    if hasattr(lib, "tfllm_torch_linear_f32_bias"):
+        lib.tfllm_torch_linear_f32_bias.restype = C.c_int
+        lib.tfllm_torch_linear_f32_bias.argtypes = signatures["linear"][1] + [C.c_void_p]
     if hasattr(lib, "tfllm_torch_pointwise"):
         lib.tfllm_torch_pointwise.restype = C.c_int
         lib.tfllm_torch_pointwise.argtypes = [C.c_void_p, C.c_uint64, C.c_void_p, C.c_void_p, C.POINTER(C.c_size_t)]
     if hasattr(lib, "tfllm_torch_pointwise_fp32"):
         lib.tfllm_torch_pointwise_fp32.restype = C.c_int
         lib.tfllm_torch_pointwise_fp32.argtypes = [C.c_void_p, C.c_uint64, C.c_void_p, C.c_void_p, C.POINTER(C.c_size_t)]
+    if hasattr(lib, "tfllm_torch_sam3_window_f32"):
+        lib.tfllm_torch_sam3_window_f32.restype = C.c_int
+        lib.tfllm_torch_sam3_window_f32.argtypes = [C.c_void_p] * 5 + [C.c_size_t, C.POINTER(C.c_size_t)]
+    if hasattr(lib, "tfllm_torch_sam3_memory_f32"):
+        lib.tfllm_torch_sam3_memory_f32.restype = C.c_int
+        lib.tfllm_torch_sam3_memory_f32.argtypes = [C.c_void_p] * 5 + [C.c_size_t] * 3
     if hasattr(lib, "tfllm_torch_window_fp32"):
         lib.tfllm_torch_window_fp32.restype = C.c_int
         lib.tfllm_torch_window_fp32.argtypes = [C.c_void_p] * 5 + [C.POINTER(C.c_size_t)] * 2 + [C.c_float]
@@ -346,10 +355,10 @@ class NpuRuntime:
         if weight.runtime is not self:raise ValueError("weight belongs to a different runtime")
         return _conv_transpose(_tensor(x), self.id, weight.handle, out_channels, height, width)
 
-    def linear(self, x, weight, out_features):
+    def linear(self, x, weight, out_features, bias=None):
         if weight.runtime is not self:
             raise ValueError("weight belongs to a different runtime")
-        return _linear(_tensor(x), self.id, weight.handle, out_features)
+        return _linear(_tensor(x), self.id, weight.handle, out_features, bias)
 
     def pack_fc(self, weight):
         """Prepare a static [out_features, in_features] FC weight on NPU40T."""
@@ -434,6 +443,36 @@ class NpuRuntime:
         op = _pointwise_fp32 if x.dtype == torch.float32 else _pointwise
         return op(x, self.id, weight.handle, out_channels, stride, *padding)
 
+    @property
+    def supports_sam3_window(self):
+        return self.backend == "npu" and hasattr(self._lib, "tfllm_torch_sam3_window_f32")
+
+    def sam3_window_attention(self, query, key, value):
+        """Opt-in unmasked SAM3 ViT SDPA. FP32 I/O, quantized QK scores, scale 1/8."""
+        if not self.supports_sam3_window:
+            raise RuntimeError("SAM3 window attention requires an updated TFLLM NPU library")
+        q, k, v = _attention_tensors(query, key, value, contiguous=False)
+        return _sam3_window(q, k, v, self.id)
+
+    @property
+    def supports_sam3_memory(self):
+        return self.backend == "npu" and self.attention_fast and hasattr(self._lib, "tfllm_torch_sam3_memory_f32")
+
+    def sam3_memory_attention(self, query, key, value):
+        """Dense noncausal tracker SDPA with a single 256-channel head and default scale."""
+        if not self.supports_sam3_memory:
+            raise RuntimeError("SAM3 memory attention requires an updated NPU library and attention_fast=True")
+        q, k, v = _attention_tensors(query, key, value, contiguous=False)
+        b, heads, _, rows, keys, dim, dv = _attention_geometry(q, k, v, False)
+        if q.dtype != torch.float32 or (heads, dim, dv) != (1, 256, 256) or rows > 5184 or keys > 65536:
+            raise ValueError("SAM3 memory requires FP32 [B,1,Q<=5184,256] and [B,1,K<=65536,256]")
+        if keys <= 16384:
+            return self.attention(q, k, v)
+        q, k, v = (x.resolve_neg().contiguous() for x in (q, k, v))
+        out = torch.empty_like(q)
+        self._call("sam3_memory_f32", q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), b, rows, keys)
+        return out
+
     def attention(self, query, key, value, *, is_causal=False, scale=None, enable_gqa=False, attn_mask=None):
         """Strict fused SDPA: no Torch score/probability tensors or fallback."""
         if self.backend != "npu":
@@ -516,7 +555,7 @@ class NpuRuntime:
         raise TypeError("NPU runtime handles are process-local; save module.state_dict(), not the runtime")
 
 
-def _linear_impl(x: torch.Tensor, runtime: int, weight: int, out_features: int) -> torch.Tensor:
+def _linear_impl(x: torch.Tensor, runtime: int, weight: int, out_features: int, bias=None) -> torch.Tensor:
     x = _tensor(x)
     if x.ndim < 1 or x.shape[-1] <= 0 or out_features <= 0:
         raise ValueError("invalid Linear shape")
@@ -524,8 +563,19 @@ def _linear_impl(x: torch.Tensor, runtime: int, weight: int, out_features: int) 
     context = _context(runtime)
     op = "linear_f32" if x.dtype == torch.float32 else "linear"
     if x.dtype == torch.float32: _external_dtype(context)
-    context._call(op, weight, x.data_ptr(), y.data_ptr(), x.numel() // x.shape[-1], x.shape[-1], out_features)
-    return y
+    args = (weight, x.data_ptr(), y.data_ptr(), x.numel() // x.shape[-1], x.shape[-1], out_features)
+    if bias is not None:
+        if bias.shape != (out_features,) or bias.dtype != x.dtype:
+            raise ValueError("Linear bias must be a vector matching output width and dtype")
+        bias = _tensor(bias).resolve_neg()
+        if (x.dtype == torch.float32 and context.backend == "npu"
+                and hasattr(context._lib, "tfllm_torch_linear_f32_bias")):
+            context._call("linear_f32_bias", *args, bias.data_ptr())
+            return y
+    context._call(op, *args)
+    # Fresh output owned by this dispatcher call, including on older ABI 2
+    # libraries. FP16 rounds the projection before adding bias as before.
+    return y if bias is None else y.add_(bias)
 
 
 # Keep a dispatcher operator (including fake/compile support), but register the
@@ -533,7 +583,7 @@ def _linear_impl(x: torch.Tensor, runtime: int, weight: int, out_features: int) 
 # alias checks are measurable for small synchronous projections on the board.
 _linear_library = torch.library.Library("tfllm", "FRAGMENT")
 _linear_library.define(
-    "linear(Tensor x, SymInt runtime, SymInt weight, SymInt out_features) -> Tensor",
+    "linear(Tensor x, SymInt runtime, SymInt weight, SymInt out_features, Tensor? bias=None) -> Tensor",
     tags=(torch.Tag.pt2_compliant_tag,),
 )
 _linear_library.impl("linear", _linear_impl, "CompositeExplicitAutograd")
@@ -548,7 +598,7 @@ torch.library.register_autograd(_linear, _linear_backward)
 
 
 @torch.library.register_fake("tfllm::linear")
-def _linear_fake(x, runtime, weight, out_features):
+def _linear_fake(x, runtime, weight, out_features, bias=None):
     return x.new_empty((*x.shape[:-1], out_features))
 
 
@@ -703,6 +753,30 @@ def _attention_fake(query, key, value, runtime, is_causal, scale, enable_gqa):
     if _strided_attention_available(query,key,value,shape,_contexts.get(runtime)):
         return query.new_empty((shape[0],shape[3],shape[1],shape[6])).transpose(1,2)
     return query.new_empty((*query.shape[:-1], value.shape[-1]))
+
+
+def _sam3_output(query, key, value):
+    q, k, v = _attention_tensors(query, key, value, contiguous=False)
+    if q.dtype != torch.float32 or q.shape != k.shape or q.shape != v.shape or (
+            q.ndim != 4 or q.shape[0] not in (4, 9) or q.shape[1:] != (16, 576, 64)):
+        raise ValueError("SAM3 window expects CPU FP32 Q/K/V [4 or 9,16,576,64]")
+    if any(t.stride(-1) != 1 or t.is_neg() for t in (q, k, v)):
+        raise ValueError("SAM3 window requires unit last stride and materialized FP32 values")
+    return q.new_empty((q.shape[0], 576, 16, 64)).transpose(1, 2)
+
+
+@torch.library.custom_op("tfllm::sam3_window", mutates_args=())
+def _sam3_window(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, runtime: int) -> torch.Tensor:
+    y = _sam3_output(query, key, value)
+    strides = (C.c_size_t * 9)(*(s for t in (query, key, value) for s in t.stride()[:3]))
+    _context(runtime)._call("sam3_window_f32", query.data_ptr(), key.data_ptr(), value.data_ptr(),
+                            y.data_ptr(), query.shape[0], strides)
+    return y
+
+
+@_sam3_window.register_fake
+def _sam3_window_fake(query, key, value, runtime):
+    return _sam3_output(query, key, value)
 
 
 @torch.library.custom_op("tfllm::attention_fp32", mutates_args=())

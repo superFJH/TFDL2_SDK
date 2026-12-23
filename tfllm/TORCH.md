@@ -334,7 +334,13 @@ SDPA、量化层、自定义子类或 CUDA 专属代码；带 hooks 的层明确
 
 - Linear：输入 `[..., K]`，输出 `[..., N]`，FP16/FP32 自动分派；激活逐行、权重逐输出通道对称 U8（零点 128）。
   FP32 输入/权重直接按原值量化，FP32 结果不经过 FP16 舍入；bias 转为输出 dtype 后相加。
-  权重提前量化、转置并驻留；输入直写工作空间，反量化直写输出 Tensor；超过 1024 行自动分块。
+  权重提前量化、转置并驻留。输入直写工作空间，反量化直写输出 Tensor，行块大小由布局和矩阵尺寸决定。
+  `NpuLinear`、`optimize()` 和 `make_backend()` 在每次调用时读取当前 bias，共享权重的层可以有不同的 bias。
+  对于 K、N 均为 64 的倍数且不超过 16384 的静态 FP32 XW 投影，CPU 在反量化写回时按列加 bias，
+  省去一次整张输出的读写。先将反量化乘积舍入到 FP32，再加 bias，避免乘加收缩改变结果。
+  WXT、通道补齐、长 K 和首次校准在完成投影后加一次 bias。FP16 先舍入投影结果再加偏置，
+  BF16 桥接在转回 BF16 后相加。Python 通过可选的 ABI 2 符号 `tfllm_torch_linear_f32_bias`
+  识别新库。使用已有直接 FP32 支持的旧库时，在本次调用的新输出上原地加 bias。
   CPU 模式为浮点 Linear 参考，不模拟 NPU 对称量化误差。FP32 参考也遵守
   `TFLLM_CPU_THREADS`；直接读取 FP32 权重，其它格式每次调用只解码一次，AArch64 使用 FP32 NEON 归约。
   FP16 参考保留原有舍入边界；这些参考内核不等同于 Torch/BLAS 的优化 GEMM。
@@ -376,12 +382,16 @@ SDPA、量化层、自定义子类或 CUDA 专属代码；带 hooks 的层明确
   原生输出已补偿零点的 INT32，CPU 乘输入与通道 scale，直接写入输入对应的 FP16/FP32 输出；
   FP32 输入范围及权重量化直接读取 FP32，bias 在相应输出 dtype 下相加。
   CPU 模式有独立的相同量化整数卷积 oracle。
-- 可选 `NpuRuntime(spatial_convolution="gemm")`：空间 Conv 使用分块 im2col + NPU Linear，
-  权重逐输出通道对称 U8、输入逐 patch 对称 U8，复用 Linear 的 INT32 执行路径。
-  每个 batch 逐输出行段处理，通常至多 1024 个 patch（输出宽度大于 1024 时至少一整行），
-  不在推理路径构造整图展开矩阵；padding 使用实数零，bias 在所选输出 dtype 下相加。
-  原始权重不变，但量化规则与 native 路径不同；质量和实际速度需要重新验收。
-  这个选项只更改 Python 桥接，使用已有的 native Linear ABI，不需要为该选项重编 C++ 库。
+- 可选 `NpuRuntime(spatial_convolution="gemm")`，也可只为一层指定
+  `NpuConv2d.from_conv2d(conv, runtime=runtime, implementation="gemm")`。
+  原生可处理的 1×1 仍用逐像素路径。其他卷积在 CPU 上用 `Tensor.unfold` 建立滑窗视图，
+  按 OIHW 的输入通道、核高、核宽顺序打包后交给 NPU Linear。支持 groups=1、正整数的
+  两轴 stride 和 dilation、非负的对称零填充，允许 14×14 / stride 14 等超出原生几何限制的形状。
+  需要遵守 Linear 后端的矩阵形状限制。输出尺寸按含 dilation 的有效核计算，丢弃右下角不足一窗的尾部。
+  非重叠且展开数据不超过 16 MiB 时一次投影，输出为 NCHW 形状的 channels-last 视图。
+  其他情况按整行分块，目标不超过 1024 个 patch 和 16 MiB 的输入暂存，至少处理一个输出行。
+  权重逐输出通道、输入逐 patch 对称 U8，bias 在输出 dtype 下相加。该量化规则与原生空间卷积不同，
+  需按任务验证。更新 Python 包即可使用，默认 native 不会自动切换到 GEMM。
 
 2026-10-14 的真实板端 probe 已发现空间 Conv 在 stride=2 和 stride=4 下均有 INT32
 不匹配，stride=4 切换到旧同步缓存维护后仍出现同一错排。
@@ -406,7 +416,7 @@ TFLLM_NPU_VERIFY_OUTPUTS=1 python TFLLM/examples/torch_conv_probe.py \
 更新 `tfllm.torch` Python 包及 probe 后运行，沿用现有 `TFLLM_TORCH_LIBRARY`。
 probe 的 GEMM 参考单独使用逐 patch/逐输出通道对称量化，同时报告与 FP32 卷积的误差。
 
-第一版空间卷积限制：Conv2d/NCHW/OIHW、groups=1、dilation=1、两方向相同 stride 1..7，
+原生空间卷积限制：Conv2d/NCHW/OIHW、groups=1、dilation=1、两方向相同 stride 1..7，
 kernel 每边 1..7、padding 每边 0..7；3×3 的 Cin×Kh×Kw≤33025（保留完整 INT32 累加范围），其他 kernel 暂保留≤4608；native 路径输入宽度超过 1024 必须为 32 的倍数。
 3×3 超过 4608 的归约由 SDK 沿输入通道拆分，各块在 NPU 上计算并以 INT32 累加，最后统一反量化；
 例如 3×3、Cin=768 的 K=6912 可直接使用原生卷积。权重仍按完整输出通道逐通道量化，并复用命令模板。
@@ -449,7 +459,8 @@ with torch.inference_mode():
 ## 按工作量均匀分核
 
 TFLLM 默认启用自适应分核（`NPU_SPLIT revision=5`），切分模型将 0–7 号 TFACC
-视为相同算力。Linear（含 1×1 Conv）按每个至多 1024 行的 GEMM，
+视为相同算力。普通 Linear 按实际提交的每个 GEMM 行块计算，Torch 默认宽投影为
+1024 行，窄投影为 4096 或 8192 行，尾块按实际对齐后的行数重新选择网格。
 空间 Conv 按单图，融合 SDPA 按单个 head 的 QK+AV 工作量选择计算核数上限：
 
 | MAC 数（默认门槛） | 上限 |
@@ -475,7 +486,11 @@ score 预算时，四个 band 各为 256 行，共执行 1024 行，不再因大
 并行 head 或独立请求仍可占用不同核对。计算单核仍获取完整核对的驱动 lease，
 芯片内存初始化也仍会短暂获取所有核对。
 `TFLLM_NPU_ADAPTIVE_SPLIT=0` 恢复旧 SDK Grid 策略，默认上限 8。
-`TFLLM_NPU_TRACE_SPLIT=1` 打印 GEMM/Conv 模板和 SDPA 的分片选择；测速时关闭此日志。
+`TFLLM_NPU_TRACE_SPLIT=1` 打印 GEMM/Conv 模板和 SDPA 的分片选择，测速时关闭此日志。
+静态 XW 按 M 行和 N 输出列分区，通常以 16 行、64 列为粒度。单核执行整个 K 归约，
+大 K 可以在核内再分段。Qwen 等模型的特定 FFN 另有专用布局和非等宽分片。
+窗口 SDPA 按独立窗口和 head 分组，日志里的单核 QK、AV 模板不代表整层只用了一个核。
+实测分类、切分图和 Qwen 对照见 [SAM3 TOPS 分析](../Tools/YOLOLocalTrain/SAM3_TOPS.md)。
 拆分参数进入磁盘 recipe 版本，避免加载旧布局；无需重新量化模型。
 
 板端重编部署 `libtfllm-torch` 后，用固定随机输入对比热运行，不下载 checkpoint：
@@ -525,6 +540,30 @@ FP32 softmax 利用归一化分母在 U8 codes 中抵消，将 exp 求和与量�
 普通、因果、GQA、区间与 CSR 块稀疏 attention 同样具备直接 FP32 通道。
 已提交后的设备错误继续上报，不重放到 CPU。
 
+**SAM3 的 24×24 窗口**可单独调用 `runtime.sam3_window_attention(q, k, v)`。
+`runtime.supports_sam3_window` 指示当前 NPU 库是否导出这个入口。只接受 CPU 上的
+FP32 Q/K/V，三者形状相同且为 `[4 或 9, 16, 576, 64]`，末维步长为 1。
+固定缩放为 1/8，无掩码、无 dropout、非因果，不支持训练。输出为相同逻辑形状的
+FP32 视图，转为 `[B,576,16,64]` 后可直接合并多头。调用要求启用融合注意力、
+命令内缓存管理及窗口批处理，关闭这些功能或使用旧库时会报错。
+
+该入口按窗口和 head 打包 QKᵀ 与 AV，K、V 逐头去均值，AV 反量化后加回 V 的均值。
+QK 的 U8 分数采用 11 位移位，饱和项用量化操作数重新计算点积。CPU 在 FP32 上做
+Softmax 并量化概率。该数值路径需要单独验证下游精度，普通 `attention()` 不会自动选用。
+可在 NPU40T 上设置 `TFLLM_NPU_VERIFY_OUTPUTS=1` 并运行源码中的
+`TFLLM/tests/torch_sam3_window_test.py`，检查交错投影、饱和修正和缓存隔离。
+
+**SAM3 视频长记忆**用 `runtime.sam3_memory_attention(q,k,v)`。完整视频接口见
+[VISION.md](VISION.md#sam3-视频检测和追踪)。要求 NPU FAST、CPU FP32 张量、
+单头、默认缩放 1/16，无掩码、无因果、无 dropout。Q 为 `[B,1,Q≤5184,256]`，
+K/V 为 `[B,1,K≤65536,256]`。通用 `attention()` 的键长限制保持 16384。
+
+超过 16384 时按键长切成尽量等长的块，每块仍在 NPU 计算 QK 和 AV。CPU 在
+FP32 softmax 中输出每行的 log-sum-exp，再加回该块 K 去均值引入的
+`dot(q, mean(K_block))/16`。用校正后的分区函数对各块结果在线加权，保留全部历史
+和目标指针，避免物化整张注意力矩阵。量化仍会导致与 Torch FP32 的数值差异。
+`TFLLM/tests/torch_sam3_memory_test.py` 覆盖 16384 边界、不同 K 均值、非等长尾块和多目标。
+
 诊断开关（每组对照单独启动进程）：
 
 | 环境变量 | 默认值 / 含义 |
@@ -562,7 +601,10 @@ Linear 布局开关在创建 runtime 时读取，只用于普通静态 Linear；
 TFLLM_NPU_LINEAR_LAYOUT=auto TFLLM_NPU_LINEAR_AUTOTUNE=1 python3 your_torch_program.py
 ```
 
-这会在 XW/WXT、full/lite 比例、1/2/4/8 核、M/N 网格和行块之间搜索。
+这会在 XW/WXT、full/lite 比例、1/2/4/6/8 核、M/N 网格和行块之间搜索。
+每个候选在提交前分别检查完整行块和末尾不足一块的行数。例如 M=5184、行块为 1024 时，
+若某种分块方案只适用于前五块，无法覆盖最后 64 行，则跳过该方案。
+校准时比较加偏置前的结果，避免偏置掩盖数值差异。缓存命中的 XW 方案可直接在反量化时加偏置。
 每个候选使用原量化参数和 INT32 输出，并与当前输入的基线完整输出逐字节核对。
 选择按逻辑 M/K/N、FP16/FP32 和输入行距保存在当前 runtime 内；相同形状换权重仍可复用选择。
 `NPU_LINEAR_TUNE` 日志给出布局、网格、行块、核数及候选计时。显式指定 `xw` / `wxt` 等
@@ -921,6 +963,11 @@ GEMM 默认按工作量和等算力模型切分 M/N；原生 Conv 按输出通�
 这不改变逻辑 H/W，也不进行图像 padding；整幅及分片缓冲仍使用安全的物理通道间距。
 每个分片准备 16/8 MAU 变体，任务可在任意空闲核对之间调度。能否同时用满八核取决于形状和竞争，
 不会为不足以有效拆分的小算子伪造八路工作。多个 module 不能各创建一套 runtime。
+
+空间卷积按分片检查 INT32 输出的物理大小，包含通道和空间补齐。板端实测单片达到
+16 MiB 时，命令内按地址范围回写可能读到旧值。只要有一个分片达到边界，整份卷积
+模板就使用核对整体回写，保持原分片和量化规则。磁盘模板加载时复用相同判断。
+可在板上运行 `python3 TFLLM/tests/torch_conv_writeback_test.py` 回归边界。
 
 静态权重与在途工作空间分离；并发执行命令和 A/C 缓冲私有，完整等待后回收。
 错误/超时沿用原有芯片隔离，不释放可能仍被 DMA 使用的资源。close() 等待本 runtime 的活动调用结束。

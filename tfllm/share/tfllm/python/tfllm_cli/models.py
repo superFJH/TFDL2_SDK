@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 CACHE_VERSION = 3
-VISION_ARCHITECTURES = {"Qwen3VLForConditionalGeneration", "Qwen2VLForConditionalGeneration",
+VISION_ARCHITECTURES = {"Qwen4MoeForConditionalGeneration", "Qwen3VLForConditionalGeneration", "Qwen2VLForConditionalGeneration",
                         "Qwen2_5_VLForConditionalGeneration", "LlavaForConditionalGeneration",
                         "LlavaNextForConditionalGeneration", "Mistral3ForConditionalGeneration",
                         "InternVLChatModel", "InternVLForConditionalGeneration",
@@ -21,8 +21,9 @@ VISION_ARCHITECTURES = {"Qwen3VLForConditionalGeneration", "Qwen2VLForConditiona
 AUDIO_ARCHITECTURES = {"Qwen3ASRForConditionalGeneration"}
 
 
-def check_safetensors(files, limit=30_000_000_000):
+def check_safetensors(files, limit=30_000_000_000, *, qwen4=False, fp8_block=None):
     parameters, names = 0, set()
+    fp8_weights, scales = {}, {}
     for file in files:
         with file.open("rb") as f:
             length = f.read(8)
@@ -39,6 +40,17 @@ def check_safetensors(files, limit=30_000_000_000):
                 raise ValueError("Duplicate tensor: " + name)
             names.add(name)
             item_size = {"F16": 2, "BF16": 2, "F32": 4}.get(tensor.get("dtype"))
+            if fp8_block and tensor.get("dtype") == "F8_E4M3":
+                if not name.endswith(".weight") or len(tensor["shape"]) != 2:
+                    raise ValueError("Expected a 2D FP8 weight: " + name)
+                fp8_weights[name] = tensor["shape"]
+                item_size = 1
+            if fp8_block and name.endswith("_scale_inv"):
+                scales[name[:-len("_scale_inv")]] = tensor["shape"]
+            if qwen4 and tensor.get("dtype") == "I64" and name.endswith((
+                    "ple_embedding.layer_multipliers", "ple_embedding.ngram_heads_offsets",
+                    "ple_embedding.ngram_heads_vocab_sizes")):
+                item_size = 8
             if not item_size:
                 raise ValueError("Only floating safetensors are currently accepted: " + name)
             count = 1
@@ -52,6 +64,12 @@ def check_safetensors(files, limit=30_000_000_000):
             parameters += count
             if parameters>limit:
                 raise ValueError("Model exceeds total parameter limit")
+    if fp8_block:
+        if not fp8_weights or fp8_weights.keys() != scales.keys():
+            raise ValueError("Each E4M3 weight must have one matching weight_scale_inv tensor")
+        for name, shape in fp8_weights.items():
+            if scales[name] != [(n + b - 1) // b for n, b in zip(shape, fp8_block)]:
+                raise ValueError("Invalid FP8 block scale shape: " + name)
     return parameters
 
 
@@ -63,13 +81,17 @@ def load_manifest(directory):
     value = read_json(directory / "manifest.json")
     if value.get("tfllm_cache_version") != CACHE_VERSION:
         raise ValueError("Unsupported TFLLM cache version; re-import the original model directory/GGUF with this TFLLM version")
-    if value.get("decode_quantization") not in {"source", "q4_0"}:
+    if value.get("decode_quantization") not in {"source", "q4_0", "q4_0_memory"}:
         raise ValueError("Missing/invalid decode policy in TFLLM cache")
-    for field in ("package", "gguf") + (("mmproj",) if value.get("mmproj") else ()):
+    memory_q4 = value["decode_quantization"] == "q4_0_memory"
+    fields = ("gguf",) if memory_q4 else ("package", "gguf")
+    for field in fields + (("mmproj",) if value.get("mmproj") else ()):
         value[field] = str((directory / value[field]).resolve())
     if value.get("source_gguf"):
         value["source_gguf"] = str((directory / value["source_gguf"]).resolve())
-    if not all(Path(value["package"] + ext).is_file() for ext in (".tfllm", ".weights", ".commands")) or not all(p.is_file() for p in gguf_shards(Path(value["gguf"]))):
+    package_ok = memory_q4 or all(Path(value["package"] + ext).is_file()
+                                  for ext in (".tfllm", ".weights", ".commands"))
+    if not package_ok or not all(p.is_file() for p in gguf_shards(Path(value["gguf"]))):
         raise ValueError("Incomplete TFLLM cache entry; keep its package and all decode GGUF shards")
     if value.get("mmproj") and not Path(value["mmproj"]).is_file():
         raise ValueError("Missing mmproj asset in TFLLM cache")
@@ -114,7 +136,7 @@ def architectures(config):
     return config.get("architectures") or config.get("text_config", {}).get("architectures") or []
 
 
-def source_files(path, gguf_file=None):
+def source_files(path, gguf_file=None, *, memory_q4=False):
     if path.is_file():
         if path.suffix.lower() != ".gguf":
             raise ValueError("Model file must be GGUF; safetensors input requires its model directory")
@@ -127,13 +149,13 @@ def source_files(path, gguf_file=None):
     elif (path / "config.json").is_file() and list(path.glob("*.safetensors")):
         candidates = []
     else:
-        candidates = sorted(p for p in path.glob("*.gguf") if not p.name.lower().startswith("mmproj"))
+        candidates = sorted(p for p in path.glob("*.gguf") if not p.name.lower().startswith(("mmproj", "mtp-")))
     if candidates:
         candidates = [p for p in candidates if not re.search(r"-\d{5}-of-\d{5}\.gguf$", p.name)
                       or "-00001-of-" in p.name]
         if len(candidates) != 1:
             raise ValueError("Multiple GGUF models: select a file path or --gguf-file PATTERN (include all shards)")
-        return source_files(candidates[0])
+        return source_files(candidates[0], memory_q4=memory_q4)
     if not (path / "config.json").is_file():
         raise ValueError("Expected config.json plus safetensors, or a GGUF model")
     config = read_json(path / "config.json")
@@ -145,16 +167,27 @@ def source_files(path, gguf_file=None):
     thinker = config.get("thinker_config", {})
     if not isinstance(thinker, dict):
         raise ValueError("Invalid thinker_config")
+    qwen4 = "Qwen4MoeForConditionalGeneration" in architectures(config)
     minicpm47 = "MiniCPMV4_7ForConditionalGeneration" in architectures(config)
     for cfg in (config, config.get("text_config", {}), config.get("llm_config", {}), config.get("vision_config", {}),
                 thinker, thinker.get("text_config", {}), thinker.get("audio_config", {})):
         if isinstance(cfg,dict) and any(cfg.get(k,0) for k in ("num_experts", "num_local_experts", "n_routed_experts", "num_experts_per_tok")):
+            if qwen4 and cfg is config.get("text_config") and cfg.get("model_type") == "qwen4_moe_text":
+                continue
             if not (minicpm47 and cfg is config.get("text_config") and cfg.get("model_type") == "qwen3_5_moe_text"):
                 raise ValueError("No native TFLLM adapter for this MoE architecture")
     text_config = config.get("text_config", {})
     if not isinstance(text_config, dict):
         raise ValueError("Invalid text_config: expected an object")
-    if config.get("quantization_config") or text_config.get("quantization_config") or thinker.get("text_config", {}).get("quantization_config"):
+    fp8_block = None
+    if memory_q4:
+        quant = config.get("quantization_config")
+        if not (architectures(config) == ["Qwen3ForCausalLM"] and isinstance(quant, dict)
+                and quant.get("quant_method") == "fp8" and quant.get("fmt") == "e4m3"
+                and quant.get("activation_scheme") == "dynamic" and quant.get("weight_block_size") == [128, 128]):
+            raise ValueError("--memory-q4 requires Q8_0 GGUF or Qwen3 E4M3 dynamic FP8 with 128x128 blocks")
+        fp8_block = quant["weight_block_size"]
+    elif config.get("quantization_config") or text_config.get("quantization_config") or thinker.get("text_config", {}).get("quantization_config"):
         raise ValueError("Quantized safetensors import is not validated; use floating safetensors or a supported quantized GGUF")
     if "LocateAnythingForConditionalGeneration" in architectures(config):
         vision = config.get("vision_config", {})
@@ -174,7 +207,10 @@ def source_files(path, gguf_file=None):
     if minicpm47:
         if text_config.get("model_type") != "qwen3_5_moe_text" or config.get("mrope_mode", "canvas") != "canvas":
             raise ValueError("MiniCPM-V 4.7 requires Qwen3.5 MoE text and canvas MRoPE")
-    check_safetensors(weights, 40_000_000_000 if minicpm47 else 30_000_000_000)
+    if qwen4 and (config.get("model_type") != "qwen4_moe" or text_config.get("model_type") != "qwen4_moe_text"):
+        raise ValueError("Expected Qwen4 MoE vision-language configuration")
+    check_safetensors(weights, 60_000_000_000 if qwen4 else 40_000_000_000 if minicpm47 else 30_000_000_000,
+                      qwen4=qwen4, fp8_block=fp8_block)
     index = path / "model.safetensors.index.json"
     if index.is_file():
         for name in set(read_json(index)["weight_map"].values()):
@@ -201,6 +237,9 @@ def run(command):
 
 
 def prepare(args, bin_dir, converter_dir):
+    memory_q4 = getattr(args, "memory_q4", False)
+    if memory_q4 and not sys.platform.startswith("linux"):
+        raise ValueError("--memory-q4 requires Linux memfd and /proc/self/fd")
     selection = getattr(args, "mmproj", "auto")
     original = Path(args.model).expanduser()
     if not original.exists():
@@ -217,6 +256,8 @@ def prepare(args, bin_dir, converter_dir):
         original = choices[0].resolve()
     if original.is_dir() and (original / "manifest.json").is_file():
         manifest = load_manifest(original)
+        if memory_q4 and manifest["decode_quantization"] != "q4_0_memory":
+            raise ValueError("Use the original Q8_0 GGUF with --memory-q4, not a converted package")
         if selection == "none":
             manifest.pop("mmproj", None)
         elif selection != "auto":
@@ -225,7 +266,7 @@ def prepare(args, bin_dir, converter_dir):
                 raise ValueError("Missing --mmproj file")
             manifest["mmproj"] = str(file)
         return manifest
-    source, files, hf = source_files(original, args.gguf_file)
+    source, files, hf = source_files(original, args.gguf_file, memory_q4=memory_q4)
     is_asr = hf and bool(set(architectures(read_json(source / "config.json"))) & AUDIO_ARCHITECTURES)
     mmproj = None
     export_vision = False
@@ -251,17 +292,31 @@ def prepare(args, bin_dir, converter_dir):
         mmproj = mmproj.resolve()
     if mmproj:
         files = files + [mmproj]
-    converter = bin_dir / "tfllm-convert"
-    if not converter.is_file():
-        raise RuntimeError("Missing tfllm-convert; build/install with TFLLM_WITH_LLAMA=ON")
+    if memory_q4 and not hf:
+        # Existing Q8_0 shards are already the deployment format.
+        return dict(gguf=str(source), source_gguf=str(source), decode_quantization="q4_0_memory",
+                    source=str(source), mmproj=str(mmproj) if mmproj else None)
     revision_file = converter_dir / "REVISION"
     version = revision_file.read_text().strip() if revision_file.is_file() else "checkout"
-    key_data = [CACHE_VERSION, version, fingerprint(files), fingerprint([converter]), "u8-row-symmetric", "vision-dense-v2", export_vision, str(mmproj), "auto-decode-q4_0-v2"]
-    if is_asr:
-        key_data.append("asr-f16-source-q4_0-decode-v2")
+    if memory_q4:
+        script = converter_dir / "convert_hf_to_gguf.py"
+        if not script.is_file():
+            raise RuntimeError("Missing installed HF converter")
+        key_data = [CACHE_VERSION, version, fingerprint(files), "fp8-q8-memory-q4-v1",
+                    fingerprint([script]), str(mmproj)]
+    else:
+        converter = bin_dir / "tfllm-convert"
+        if not converter.is_file():
+            raise RuntimeError("Missing tfllm-convert; build/install with TFLLM_WITH_LLAMA=ON")
+        key_data = [CACHE_VERSION, version, fingerprint(files), fingerprint([converter]), "u8-row-symmetric",
+                    "vision-dense-v2", export_vision, str(mmproj), "auto-decode-q4_0-v2"]
+        if is_asr:
+            key_data.append("asr-f16-source-q4_0-decode-v2")
     # Converter changes must invalidate already compiled HF packages too.
     if hf:
         key_data.append(fingerprint(sorted((converter_dir / "conversion").glob("*.py"))))
+    if os.environ.get("TFLLM_QWEN4_PREFILL") == "grouped":
+        key_data.append("qwen4-grouped-u8-v1")
     key = hashlib.sha256(json.dumps(key_data).encode()).hexdigest()
     cache = Path(args.cache_dir).expanduser().resolve()
     cache.mkdir(parents=True, exist_ok=True)
@@ -283,7 +338,8 @@ def prepare(args, bin_dir, converter_dir):
                 if not script.is_file():
                     raise RuntimeError("Missing installed HF converter")
                 gguf = temporary / "source.gguf"
-                command = [sys.executable, script, source, "--outtype", "f16" if is_asr else "auto", "--outfile", gguf]
+                outtype = "q8_0" if memory_q4 else "f16" if is_asr else "auto"
+                command = [sys.executable, script, source, "--outtype", outtype, "--outfile", gguf]
                 # Only MiniCPM-V 4.7's Qwen3.5 decoder needs MTP stripped.
                 # The pinned converter rejects this flag for non-MTP models.
                 if "MiniCPMV4_7ForConditionalGeneration" in architectures(read_json(source / "config.json")):
@@ -300,7 +356,8 @@ def prepare(args, bin_dir, converter_dir):
                 mmproj = temporary / "mmproj.gguf"
                 run([sys.executable, script, source, "--mmproj", "--outtype", "auto", "--outfile", mmproj])
             decode = temporary / "decode-q4_0.gguf"
-            run([converter, gguf, temporary / "model", "--require-native", "--decode-q4-auto", decode])
+            if not memory_q4:
+                run([converter, gguf, temporary / "model", "--require-native", "--decode-q4-auto", decode])
             if is_asr and not decode.is_file():
                 raise RuntimeError("Qwen3-ASR import requires a paired Q4_0 decode GGUF")
             # If input changed while converting, do not publish this snapshot.
@@ -315,12 +372,16 @@ def prepare(args, bin_dir, converter_dir):
                     template = read_json(source / "chat_template.json").get("chat_template")
                 elif (source / "tokenizer_config.json").is_file():
                     template = read_json(source / "tokenizer_config.json").get("chat_template")
-            manifest = dict(tfllm_cache_version=CACHE_VERSION, package="model",
+            manifest = dict(tfllm_cache_version=CACHE_VERSION,
                             gguf=decode.name if decode.is_file() else "source.gguf" if hf else str(gguf),
                             source_gguf="source.gguf" if hf else str(gguf),
                             decode_quantization="q4_0" if decode.is_file() else "source",
                             source=str(source), source_fingerprint=key_data[2], generation_config=generation,
                             chat_template=template, mmproj="mmproj.gguf" if export_vision else str(mmproj) if mmproj else None)
+            if memory_q4:
+                manifest["decode_quantization"] = "q4_0_memory"
+            else:
+                manifest["package"] = "model"
             if is_asr:
                 manifest["modality"] = "audio"
             (temporary / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2))

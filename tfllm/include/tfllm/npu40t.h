@@ -120,6 +120,9 @@ public:
     void RunFp16Into(const Tensor&,Fp16InputView,Fp16OutputView) override;
     void RunFp32BridgeInto(const Tensor&,Fp32InputView,Fp32OutputView) override;
     void RunFp32Into(const Tensor&,Fp32InputView,Fp32OutputView) override;
+    // Borrow a contiguous per-column bias for one synchronous projection.
+    // False means no work was submitted and the destination is untouched.
+    bool TryFp32LinearBias(const Tensor&,Fp32InputView,Fp32OutputView,const float* bias);
     // Explicit short-row W8A8 FC. Prepare preserves logical dimensions and
     // owns packed weights. Run returns dequantized values before bias.
     bool CanUseShortFc(size_t k,size_t n) const noexcept;
@@ -160,6 +163,9 @@ public:
     bool RunWindowAttentionFp32Native(const float*,const float*,const float*,float*,
                                size_t jobs,size_t queries,size_t dim,size_t heads,float scale,const size_t* strides,
                                size_t keys=64) override;
+    // SAM3 ViT only. Q/K/V are strided [windows,16,576,64], last stride 1.
+    // Output storage is [windows,576,16,64] for a zero-copy merge of heads.
+    void RunSam3WindowFp32(const float*,const float*,const float*,float*,size_t windows,const size_t* strides);
     bool RunAttentionFp32Scoped(const Tensor&,const Tensor&,Fp32InputView,Fp32OutputView,
                       const AttentionMask&,const std::shared_ptr<AttentionWorkspaceScope>&) override;
     std::shared_ptr<AttentionWorkspaceScope> CreateAttentionWorkspaceScope() override;

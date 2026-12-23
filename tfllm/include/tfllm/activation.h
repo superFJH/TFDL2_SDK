@@ -87,7 +87,10 @@ float QuantizeRow(const uint16_t*,uint8_t*,size_t);
 float QuantizeRoundedFp32Row(const float*,uint8_t*,size_t);
 // Direct FP32 arithmetic, without an FP16 operand/result boundary.
 float QuantizeFp32Row(const float*,uint8_t*,size_t);
+// Strided [rows,64] V -> centered row-major U8, one mean and scale per column.
+void QuantizeCenteredFp32x64(const float*,size_t rows,size_t stride,uint8_t*,float* means,float* scales);
 void DequantizeFp32Row(const int32_t*,float*,size_t,float,const float*);
+void DequantizeFp32BiasRow(const int32_t*,float*,size_t,float,const float*,const float*);
 void DequantizeRoundedFp32Row(const int32_t*,float*,size_t,float,const float*);
 // Out-of-place byte transpose: contiguous [rows][columns] -> [columns][rows].
 // No arithmetic/quantization; supports unaligned pointers and tail dimensions.
@@ -170,6 +173,6 @@ bool ScoreCodesClipped(const uint8_t*,size_t);
 // no FP16 logits/probability tile. Preserves DequantizeRow -> SoftmaxQuantize.
 float SoftmaxQuantizeI32(const Int32ScoreSpan*,size_t spans,uint8_t*,size_t columns,
                         size_t first,size_t valid,float query_scale,float scale,float cap,std::vector<float>& scratch,
-                        bool fp32=false,const float* bias=nullptr,bool* empty=nullptr);
+                        bool fp32=false,const float* bias=nullptr,bool* empty=nullptr,float* logsumexp=nullptr);
 }
 }
