@@ -1,0 +1,7 @@
+torch>=2.6
+torchvision
+ultralytics==8.4.253
+onnx
+onnxruntime
+Flask>=3.1,<4
+Pillow

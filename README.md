@@ -31,7 +31,7 @@ TFDL2_SDK/
 ├── ConvertTools/       # 模型转换工具链
 │   ├── exe/            #   二进制转换工具 TFConvertor
 │   └── python/         #   Python转换工具 onnx2tfdl
-├── Example/            # C++示例（分类、检测、分割、Benchmark等）
+├── Example/            # C++ 和 Python 示例（推理、训练、Benchmark 等）
 ├── bin/                # 预编译可执行文件
 └── Doc/legacy/         # 完整文档
 └── tfllm               # 基于ThinkForce NPU和开源LLama.cpp的LLM推理引擎，使用PD分离实现，prefill使用NPU，decode使用llama.cpp 在arm cpu上进行
@@ -90,6 +90,8 @@ pip install .
 ```
 
 安装完成后即可使用 `TFDL2` Python包进行开发。
+
+[YOLO 本地训练示例](Example/YOLOLocalTrain/README.md) 在 NPU40T 上提取冻结特征，在 CPU 上微调 YOLOv8、YOLO11 和 YOLO26。训练代码和依赖清单都在示例目录中，可直接使用标准 TFDL2 推理包。也可在 [TFDL2 Studio](Example/YOLOLocalTrain/STUDIO.md) 中用 SAM3 辅助标注、查看训练曲线、续训并导出 FB。
 
 ### 2. 模型转换与量化
 
@@ -253,6 +255,7 @@ TFConvertor / Python转换工具
 | `Example/Benchmark/` | 性能基准测试工具 |
 | `Example/rtspServer/` | RTSP视频流推理服务 |
 | `Example/PythonDevelop/` | Python开发示例（Jupyter Notebook） |
+| [Example/YOLOLocalTrain/](Example/YOLOLocalTrain/README.md) | Python 现场训练、冻结层对照、INT8 导出和回测 |
 
 
 ## 文档
