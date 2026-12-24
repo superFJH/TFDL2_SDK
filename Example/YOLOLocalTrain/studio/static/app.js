@@ -63,8 +63,7 @@ let projects = [],
   doc,
   drag,
   toastTimer,
-  refreshTimer,
-  busySam = false;
+  refreshTimer;
 const rows = () => Object.values(p.assets);
 const url = (suffix = "") => "/api/" + p.id + suffix;
 const photo = (item, thumb = false) => url("/images/" + item.id + (thumb ? "?thumb" : ""));
@@ -85,13 +84,13 @@ function toast(text, bad = false) {
   el.className = bad ? "bad" : "";
   toastTimer = setTimeout(() => (el.hidden = true), bad ? 6500 : 3000);
 }
-async function api(path, body) {
+async function api(path, body, options = {}) {
   const init = body ? { method: "POST", headers: { "X-Studio": "1" }, body } : {};
   if (body && !(body instanceof FormData)) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
   }
-  const res = await fetch(path, init);
+  const res = await fetch(path, { ...init, ...options });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     throw Error(data.error || "请求失败 · HTTP " + res.status);
@@ -118,6 +117,7 @@ function shell() {
   <span class="local"><i class="led"></i> ${p?.busy ? "设备运行中" : "本地服务已连接"}</span>`;
 }
 async function load(id) {
+  stopSAM();
   config = await api("/api/projects");
   projects = config.projects;
   const current = projects.find((x) => x.id === id) || projects[0];
@@ -159,6 +159,7 @@ function schedule() {
         shell();
         if (page === "train") trainPage();
         if (page === "export") exportPage();
+        if (page === "label" && doc?.waiting && !p.busy) prepareAsset();
       }
       const clock = $("#elapsed");
       if (clock) clock.textContent = duration(Date.now() / 1000 - Number(clock.dataset.start));
@@ -308,7 +309,64 @@ const encoderHints = {
   fast: "按分割轮廓取框，密集小目标建议用 1008 px 复核。",
   quality: "保留 Torch 注意力，适合复核细节。",
 };
+// A per-tab sequence prevents a late HTTP request from preempting a newer selection.
+const samClient = crypto.randomUUID().replaceAll("-", "");
+let samSequence = 0;
+const samView = () => ({ client: samClient, seq: ++samSequence });
+const samDuration = (ms) =>
+  ms < 1 ? "< 1 ms" : ms < 100 ? Math.round(ms) + " ms" : (ms / 1000).toFixed(2) + " 秒";
+
+function stopSAM(replacing = false) {
+  if (!doc?.controller) return;
+  doc.controller.abort();
+  doc.controller = null;
+  doc.detecting = false;
+  // A replacement encode already cancels the previous image at the worker.
+  if (!replacing) api("/api/sam/cancel", samView(), { keepalive: true }).catch(() => {});
+}
+function encodingStatus(state, message) {
+  doc.prep = { state, message };
+  const el = $("#encoding");
+  if (el) {
+    el.dataset.state = state;
+    el.textContent = message;
+  }
+}
+async function prepareAsset() {
+  if (!doc || !config.sam) return;
+  stopSAM(!p.busy);
+  doc.waiting = !!p.busy;
+  if (doc.waiting) {
+    encodingStatus("waiting", "设备忙，空闲后自动编码");
+    return;
+  }
+  const current = doc;
+  const controller = new AbortController();
+  current.controller = controller;
+  encodingStatus("working", "正在后台编码，可直接输入提示或画框");
+  try {
+    const r = await api(url("/sam/" + current.item.id + "/encode"),
+      { mode: current.encoder, ...samView() }, { signal: controller.signal });
+    if (current !== doc || controller.signal.aborted) return;
+    if (r.cancelled) {
+      encodingStatus("waiting", "后台编码已取消，识别时将自动重试");
+      return;
+    }
+    const details = [
+      "图像已就绪",
+      r.cache === "features" ? "复用图像特征" : "后台编码 " + samDuration(r.encode_ms),
+    ];
+    if (!r.model_reused) details.push("模型初始化 " + samDuration(r.model_init_ms));
+    encodingStatus("ready", details.join(" · "));
+    if (current.detecting) $("#saminfo").textContent = "正在处理提示…";
+  } catch (err) {
+    if (current === doc && !controller.signal.aborted)
+      encodingStatus("waiting", "后台编码未完成，识别时将重试");
+  }
+}
 function openAsset(item) {
+  stopSAM(!!item && !p.busy);
+  drag = null;
   const mode = localStorage.getItem("sam3-mode");
   doc = item
     ? {
@@ -329,6 +387,7 @@ function openAsset(item) {
     : null;
   page = "label";
   render();
+  if (item) prepareAsset();
 }
 function annotate() {
   if (!doc) {
@@ -357,7 +416,7 @@ function annotate() {
       button("prev", "", "back", "", `aria-label="上一张" ${at === 0 ? "disabled" : ""}`) +
         `<b>${at + 1} / ${rows().length}</b>` +
         button("next", "", "arrow", "", `aria-label="下一张" ${at === rows().length - 1 ? "disabled" : ""}`) +
-        button("save", "确认标注", "check", "primary", busySam ? "disabled" : ""),
+        button("save", "确认标注", "check", "primary", doc.detecting ? "disabled" : ""),
     ) +
     `<div class="work"><div><section class="panel annotator"><div class="row tools">
  ${button("draw", "手动画框", "edit", mode === "draw" ? "soft" : "")}
@@ -374,15 +433,16 @@ function annotate() {
    .join("")}</div></div>
  <div class="stack"><section class="panel pad"><h3>${icon("spark", 19)} SAM3 辅助标注</h3>
  <label>目标类别<select id="class">${p.classes.map((n, i) => option(i, n, i === cls)).join("")}</select></label>
- <label>图像编码<select id="encoder" ${busySam ? "disabled" : ""}>${Object.entries(encoderOptions)
+ <label>图像编码<select id="encoder" ${doc.detecting ? "disabled" : ""}>${Object.entries(encoderOptions)
    .map(([key, title]) => option(key, title, key === doc.encoder))
    .join("")}</select></label>
  <p class="hint" id="encoderHint">${encoderHints[doc.encoder]}</p>
+ ${config.sam ? `<div id="encoding" role="status" data-state="${doc.prep?.state || ""}">${esc(doc.prep?.message)}</div>` : ""}
  <label>文本提示<input id="prompt" value="${esc(doc.text)}" placeholder="例如 pill 或 red car" maxlength="180"></label>
  <label>最低置信度 <b id="level">${doc.threshold}%</b><input type="range" min="5" max="95" step="1" value="${doc.threshold}" id="threshold"></label>
  <div id="candidateCount" class="hint" aria-live="polite"></div>
- ${button("sam", "识别目标", "spark", "primary full", config.sam && !busySam ? "" : "disabled")}
- <p id="saminfo">${esc(doc.info || (config.sam ? "换图需要重新编码，同图可复用特征。" : "请在服务端配置 SAM3_CHECKPOINT。"))}</p><div id="proposals"></div></section>
+ ${button("sam", "识别目标", "spark", "primary full", config.sam && !doc.detecting ? "" : "disabled")}
+ <p id="saminfo">${esc(doc.info || (config.sam ? "" : "请在服务端配置 SAM3_CHECKPOINT。"))}</p><div id="proposals"></div></section>
  <section class="panel pad"><div class="row between"><h3 id="labelcount"></h3>${button("clear", "清空", null, "text")}</div><div id="boxes"></div></section></div></div>`;
   const canvas = $("#canvas");
   canvas.onpointerdown = beginDrag;
@@ -428,7 +488,7 @@ function overlays() {
   const drafts = doc.drafts;
   $("#candidateCount").textContent = doc.candidates.length
     ? `显示 ${drafts.length} / ${doc.candidates.length} 个待选框 · 拖动即时筛选`
-    : doc.info && !busySam ? "当前没有待选框" : "";
+    : doc.info && !doc.detecting ? "当前没有待选框" : "";
   $("#proposals").innerHTML = drafts.length
     ? `<div class="row">${button("accept", "采纳可见 " + drafts.length, "check", "soft")}${button("reject", "丢弃可见")}</div>
  <div class="drafts">${drafts.map((b, i) => `<div class="row between" data-candidate="${i}"><span>#${i + 1} · ${Math.round(b.score * 100)}%</span><div class="row">${button("one", "", "check", "icon", `data-key="${i}" aria-label="采纳候选 ${i + 1}"`)}${button("drop", "", "close", "icon", `data-key="${i}" aria-label="移除候选 ${i + 1}"`)}</div></div>`).join("")}</div>`
@@ -440,7 +500,7 @@ function point(e) {
   return [clamp((e.clientX - r.left) / r.width), clamp((e.clientY - r.top) / r.height)];
 }
 function beginDrag(e) {
-  if (e.button !== 0 || drag || busySam) return;
+  if (e.button !== 0 || drag || doc.detecting) return;
   const suggestion = e.target.closest("[data-draft]");
   if (suggestion) return accept(+suggestion.dataset.draft);
   const target = e.target.closest("[data-box]");
@@ -481,14 +541,16 @@ function endDrag() {
   overlays();
 }
 async function runSAM(box) {
-  if (busySam) return;
+  if (!doc || doc.detecting) return;
   const current = doc;
   if (current.drafts.length && !confirm("新提示会替换未采纳的候选框，继续吗？")) return;
-  busySam = true;
+  current.detecting = true;
+  current.controller ??= new AbortController();
+  const { signal } = current.controller;
   $("#encoder").disabled = true;
   $('#view [data-act="save"]').disabled = true;
   $('#view [data-act="sam"]').disabled = true;
-  doc.info = "SAM3 正在识别…";
+  doc.info = doc.prep?.state === "working" ? "图像编码中，完成后自动识别…" : "SAM3 正在识别…";
   $("#saminfo").textContent = doc.info;
   try {
     const r = await api(url("/sam/" + doc.item.id), {
@@ -497,29 +559,36 @@ async function runSAM(box) {
       // Fetch once at the slider floor so lowering it can reveal previously hidden boxes.
       threshold: Number($("#threshold").min) / 100,
       mode: doc.encoder,
-    });
-    if (current !== doc) return;
-    const duration = (ms) =>
-      ms < 1 ? "< 1 ms" : ms < 100 ? Math.round(ms) + " ms" : (ms / 1000).toFixed(2) + " 秒";
+      ...samView(),
+    }, { signal });
+    if (current !== doc || signal.aborted) return;
+    if (r.cancelled) {
+      current.info = "已取消本次识别";
+      return;
+    }
+    if (doc.prep?.state !== "ready" && r.cache !== "result")
+      encodingStatus("ready", "图像已就绪");
     const details = [
       `共检出 ${r.items.length} 个候选`,
       `${r.resolution} px`,
-      r.model_reused ? "复用模型" : "模型初始化 " + duration(r.model_init_ms),
+      r.model_reused ? "复用模型" : "模型初始化 " + samDuration(r.model_init_ms),
     ];
     if (r.cache === "result") {
       details.push("复用结果");
     } else {
-      details.push(r.cache === "features" ? "复用图像特征" : "图像编码 " + duration(r.encode_ms));
-      details.push("提示与后处理 " + duration(r.decode_ms));
+      details.push(r.cache === "features" ? "复用图像特征" : "图像编码 " + samDuration(r.encode_ms));
+      details.push("提示与后处理 " + samDuration(r.decode_ms));
     }
-    details.push("服务端总计 " + duration(r.request_ms));
+    details.push("服务端总计 " + samDuration(r.request_ms));
     doc.info = details.join(" · ");
     doc.candidates = r.items;
   } catch (err) {
-    current.info = err.message;
+    if (!signal.aborted) current.info = err.message;
   } finally {
-    busySam = false;
-    if (page === "label" && doc) annotate();
+    if (current === doc && !signal.aborted) {
+      current.detecting = false;
+      if (page === "label") annotate();
+    }
   }
 }
 function takeDrafts(i) {
@@ -780,6 +849,7 @@ document.addEventListener("click", async (e) => {
     }
     if (act in pages) {
       if (!leave()) return;
+      stopSAM();
       doc = null;
       page = act;
       jobId = null;
@@ -876,6 +946,7 @@ document.addEventListener("change", async (e) => {
       doc.encoder = el.value;
       localStorage.setItem("sam3-mode", doc.encoder);
       $("#encoderHint").textContent = encoderHints[doc.encoder];
+      prepareAsset();
     }
     if (el.id === "model") $("#freeze").innerHTML = cuts(el.value);
     if (el.id === "class") {
@@ -917,6 +988,10 @@ for (const event of ["pointerover", "pointerout"])
         .querySelector('#canvas [data-draft="' + row.dataset.candidate + '"]')
         ?.classList.toggle("highlight", event === "pointerover");
   });
+window.addEventListener("pagehide", () => stopSAM());
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted && page === "label" && doc) prepareAsset();
+});
 window.addEventListener("beforeunload", (e) => {
   if (doc?.dirty || doc?.drafts.length) {
     e.preventDefault();

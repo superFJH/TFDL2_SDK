@@ -729,6 +729,30 @@ figure img {
   font-size: 12px;
   margin-bottom: 0;
 }
+#encoding {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 12px;
+  min-height: 20px;
+  margin-top: 7px;
+}
+#encoding::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+#encoding[data-state="ready"] {
+  color: var(--teal);
+}
+#encoding[data-state="working"]::before {
+  background: #e99025;
+  box-shadow: 0 0 0 3px #fff2df;
+}
 #boxes,
 .drafts,
 .scroll {

@@ -88,6 +88,12 @@ def payload():
     return body
 
 
+def sam_view(body):
+    client = body.get("client")
+    require(isinstance(client, str) and re.fullmatch(r"[0-9a-f]{32}", client), "标注窗口编号无效")
+    return client, integer(body, "seq", 1, 2**53 - 1)
+
+
 def asset(project, key):
     require(isinstance(key, str) and key in project["assets"], "找不到图片")
     return project["assets"][key]
@@ -277,14 +283,27 @@ def create_app(root, assets, lock_fd=None):
             write(folder / "project.json", project)
             return row
 
-    @app.post("/api/<pid>/sam/<key>")
-    def sam(pid, key):
+    @app.post("/api/sam/cancel")
+    def cancel_sam():
+        hw.cancel(sam_view(payload()))
+        return dict(ok=True)
+
+    @app.post("/api/<pid>/sam/<key>/encode", defaults={"prepare": True})
+    @app.post("/api/<pid>/sam/<key>", defaults={"prepare": False})
+    def sam(pid, key, prepare):
         body = payload()
+        view = sam_view(body) if prepare or "client" in body or "seq" in body else None
+        mode = body.get("mode", "balanced")
+        require(isinstance(mode, str) and mode in MODES, "不支持的 SAM3 编码模式")
+        folder = child(root, pid)
+        asset(read(folder / "project.json"), key)
+        require(Path(os.getenv("SAM3_CHECKPOINT", "")).is_file(), "请先配置 SAM3_CHECKPOINT")
+        path = folder / (key + ".png")
+        if prepare:
+            return hw.segment(path, None, None, 0.05, mode, view=view)
         text = body.get("text", "")
         box = body.get("box")
         threshold = body.get("threshold", 0.25)
-        mode = body.get("mode", "balanced")
-        require(isinstance(mode, str) and mode in MODES, "不支持的 SAM3 编码模式")
         require(
             type(threshold) in (int, float)
             and math.isfinite(threshold)
@@ -298,10 +317,7 @@ def create_app(root, assets, lock_fd=None):
         if box is not None:
             valid_box(box)
             text = ""
-        folder = child(root, pid)
-        asset(read(folder / "project.json"), key)
-        require(Path(os.getenv("SAM3_CHECKPOINT", "")).is_file(), "请先配置 SAM3_CHECKPOINT")
-        return hw.segment(folder / (key + ".png"), text.strip(), box, threshold, mode)
+        return hw.segment(path, text.strip(), box, threshold, mode, view=view)
 
     @app.post("/api/<pid>/jobs")
     def start(pid):

@@ -1,16 +1,19 @@
 """Hardware-free API tests. Run from Example/YOLOLocalTrain."""
 
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import Mock, patch
 import zipfile
 
 from PIL import Image
+from werkzeug.exceptions import Conflict
 
-from .engine import _segment
+from .engine import Hardware, _segment
 from .server import create_app
 from .store import read, write
 
@@ -24,6 +27,18 @@ def picture(color, name="image.png"):
 
 class SamWorkerTest(unittest.TestCase):
     @patch("studio.sam.Segmenter")
+    def test_cancellation_keeps_model_alive(self, segmenter):
+        pipe = Mock()
+        pipe.recv.side_effect = [("a.png", None), ("b.png", None), None]
+        segmenter.return_value.predict.side_effect = [CancelledError(), dict(cache="none")]
+        _segment(pipe)
+        segmenter.assert_called_once_with()
+        first, second = [call.args[0] for call in pipe.send.call_args_list]
+        self.assertTrue(first[0] and first[1]["cancelled"])
+        self.assertTrue(second[0] and second[1]["model_reused"])
+        self.assertEqual(second[1]["cache"], "none")
+
+    @patch("studio.sam.Segmenter")
     def test_worker_initializes_once_across_images(self, segmenter):
         pipe = Mock()
         pipe.recv.side_effect = [("a.png", "pill"), ("b.png", "pill"), None]
@@ -35,6 +50,85 @@ class SamWorkerTest(unittest.TestCase):
         first, second = [call.args[0] for call in pipe.send.call_args_list]
         self.assertEqual(first, (True, dict(items=[], model_reused=False, model_init_ms=2500)))
         self.assertEqual(second, (True, dict(items=[], model_reused=True, model_init_ms=0)))
+
+
+class SamSchedulingTest(unittest.TestCase):
+    def setUp(self):
+        self.hw = Hardware()
+        self.hw._cancel = threading.Event()
+        self.started, self.finish = threading.Event(), threading.Event()
+        self.calls = []
+
+        def send(args):
+            self.calls.append(args)
+            if len(self.calls) == 1:
+                self.started.set()
+                self.assertTrue(self.finish.wait(4))
+
+        self.hw.process = Mock()
+        self.hw.pipe = Mock()
+        self.hw.pipe.send.side_effect = send
+        self.hw.pipe.recv.return_value = (True, dict(cache="features"))
+        self.addCleanup(setattr, self.hw, "process", None)
+        self.pool = ThreadPoolExecutor(3)
+        self.addCleanup(self.pool.shutdown)
+        self.addCleanup(self.finish.set)
+
+    def submit(self, seq, path="a.png", text=None, mode="balanced"):
+        return self.pool.submit(
+            self.hw.segment, path, text, None, .05, mode, view=("tab", seq)
+        )
+
+    def test_latest_only_and_out_of_order(self):
+        first = self.submit(1)
+        self.assertTrue(self.started.wait(2))
+        middle = self.submit(2, "b.png")
+        self.assertTrue(self.hw._cancel.wait(2))
+        last = self.submit(4, "c.png")
+        self.assertTrue(middle.result(2)["cancelled"])
+        self.assertTrue(self.submit(3).result(2)["cancelled"])
+        self.finish.set()
+        self.assertTrue(first.result(2)["cancelled"])
+        self.assertEqual(last.result(2)["cache"], "features")
+        self.assertEqual([task[0] for task in self.calls], ["a.png", "c.png"])
+
+    def test_early_click_waits_and_does_not_cancel_same_image(self):
+        first = self.submit(1)
+        self.assertTrue(self.started.wait(2))
+        clicked = self.submit(2, text="pill")
+        with self.hw._condition:
+            self.assertTrue(self.hw._condition.wait_for(lambda: self.hw._pending is not None, 2))
+        self.assertFalse(self.hw._cancel.is_set())
+        self.finish.set()
+        self.assertNotIn("cancelled", first.result(2))
+        self.assertEqual(clicked.result(2)["cache"], "features")
+
+    def test_change_mode_then_leave(self):
+        first = self.submit(1)
+        self.assertTrue(self.started.wait(2))
+        other = self.submit(2, mode="fast")
+        self.assertTrue(self.hw._cancel.wait(2))
+        self.hw.cancel(("tab", 3))
+        self.assertTrue(other.result(2)["cancelled"])
+        self.finish.set()
+        self.assertTrue(first.result(2)["cancelled"])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_training_preempts_background_work(self):
+        first = self.submit(1)
+        self.assertTrue(self.started.wait(2))
+        self.hw.cancel(("another-tab", 2))
+        self.assertFalse(self.hw._cancel.is_set())
+        self.hw.acquire("train")
+        self.assertEqual(self.hw.busy, "train")
+        self.assertTrue(self.hw._cancel.is_set())
+        self.finish.set()
+        self.assertTrue(first.result(2)["cancelled"])
+        self.assertEqual(self.hw.busy, "train")
+        with self.assertRaises(Conflict):
+            self.submit(2).result(2)
+        self.hw.release()
+        self.assertIsNone(self.hw.busy)
 
 
 class StudioTest(unittest.TestCase):
@@ -62,6 +156,21 @@ class StudioTest(unittest.TestCase):
 
     def assets(self):
         return self.client.get(self.url).json["assets"]
+
+    @patch("studio.engine.Hardware.segment", return_value={"cache": "none"})
+    def test_background_encode_api(self, segment):
+        self.upload(picture("blue"))
+        path = self.url + "/sam/" + next(iter(self.assets())) + "/encode"
+        body = dict(client="a" * 32, seq=1, mode="fast")
+        with patch.dict("os.environ", SAM3_CHECKPOINT=str(self.root / "yolo11n.pt")):
+            for k, v in [("client", "bad"), ("seq", True), ("seq", 0), ("mode", "bad")]:
+                self.assertEqual(self.client.post(path, json={**body, k: v}).status_code, 400)
+            self.assertEqual(self.client.post(path, json=body).status_code, 200)
+            self.assertEqual(segment.call_args.args[1:], (None, None, .05, "fast"))
+            self.assertEqual(segment.call_args.kwargs["view"], ("a" * 32, 1))
+            self.assertEqual(self.client.post("/api/sam/cancel", json=body).status_code, 200)
+            self.assertEqual(self.client.post("/api/sam/cancel", json={}).status_code, 400)
+        self.assertFalse(next(iter(self.assets().values()))["reviewed"])
 
     @patch("studio.engine.Hardware.segment", return_value={"items": []})
     def test_encoding_profiles(self, segment):

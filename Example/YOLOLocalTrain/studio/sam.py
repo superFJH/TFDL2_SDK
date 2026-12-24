@@ -2,6 +2,8 @@
 
 import argparse
 from collections import OrderedDict
+from concurrent.futures import CancelledError
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -109,16 +111,40 @@ class Segmenter:
         restore(self.model.backbone.vision_backbone)
         self.runtime.close()
 
-    def predict(self, path, text, box=None, threshold=0.25, mode="balanced", *, reuse=True):
+    def _encode(self, path, mode, side, cancel):
         from PIL import Image
+
+        def checkpoint(*_):
+            if cancel is not None and cancel.is_set():
+                raise CancelledError
+
+        checkpoint()
+        with Image.open(path) as im:
+            image = im.convert("RGB")
+        # Bound output mask allocation for large originals. Outputs are normalized.
+        image.thumbnail((1600, 1600))
+        checkpoint()
+        with ExitStack() as hooks:
+            if cancel is not None:
+                # Let in-flight NPU work finish. Unwind the forward before the next
+                # ViT block, leaving the packed model and completed features intact.
+                for block in self.model.backbone.vision_backbone.trunk.blocks:
+                    hooks.enter_context(block.register_forward_pre_hook(checkpoint))
+            state = self.encoder.encode(image, mode, side)
+        checkpoint()
+        return state
+
+    def predict(self, path, text, box=None, threshold=0.25, mode="balanced", *, reuse=True, cancel=None):
+        """A None text without a box prepares only the image, never a prompt."""
         import torch
 
         start = time.perf_counter()
         side = MODES[mode]
         feature_key = (path, mode)
+        prepare = text is None and box is None
         key = (feature_key, text, tuple(box or ()), threshold)
         cached = feature_key in self.features
-        hit = reuse and key in self.results
+        hit = not prepare and reuse and key in self.results
         encode = decode = 0
         with torch.inference_mode():
             npu_convs = self.encoder.convs.select(mode)
@@ -129,15 +155,18 @@ class Segmenter:
                 items = self.results[key]
             else:
                 if not cached:
-                    with Image.open(path) as im:
-                        image = im.convert("RGB")
-                    # SAM3 resizes its input again. Bound the output mask allocation
-                    # for high-resolution originals. All results are normalized.
-                    image.thumbnail((1600, 1600))
-                    _put(self.features, feature_key, self.encoder.encode(image, mode, side), 2)
+                    state = self._encode(path, mode, side, cancel)
+                    _put(self.features, feature_key, state, 2)
                     encode = time.perf_counter() - start
                 self.features.move_to_end(feature_key)
+                if prepare:
+                    return dict(
+                        mode=mode, resolution=side, cache="features" if cached else "none",
+                        encode_ms=round(1000 * encode, 2),
+                    )
                 state = self.features[feature_key]
+                if cancel is not None and cancel.is_set():
+                    raise CancelledError
                 prompt_start = time.perf_counter()
                 self.proc.set_confidence_threshold(threshold)
                 try:

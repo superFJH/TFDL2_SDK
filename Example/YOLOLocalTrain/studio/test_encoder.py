@@ -1,10 +1,12 @@
 """Hardware-free operator, prompt cache, and detection metric checks."""
 
 from collections import OrderedDict
+from concurrent.futures import CancelledError
 import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -269,6 +271,46 @@ class EncoderTest(unittest.TestCase):
                     self.assertEqual(result["decode_ms"], 0)
         self.assertEqual(model.encoder.encode.call_count, 4)
         self.assertEqual(model.proc.reset_all_prompts.call_count, 5)
+
+    def test_cancel_between_blocks_and_reuse_completed_features(self):
+        model = Segmenter.__new__(Segmenter)
+        model.features, model.results = OrderedDict(), OrderedDict()
+        model.layers = 128
+        model.encoder, model.proc, model.model = Mock(), Mock(), Mock()
+        model.encoder.calls = dict(window=0, fusion=0)
+        model.encoder.convs.select.return_value = model.encoder.fpn.select.return_value = 0
+        blocks = [nn.Identity(), nn.Identity()]
+        model.model.backbone.vision_backbone.trunk.blocks = blocks
+        stop = threading.Event()
+        executed = []
+
+        def encode(image, mode, side):
+            for i, block in enumerate(blocks):
+                block(torch.zeros(1))
+                executed.append(i)
+                if len(executed) == 1:
+                    stop.set()
+            return dict(original_width=20, original_height=20, scores=torch.empty(0))
+
+        model.encoder.encode.side_effect = encode
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "image.png"
+            Image.new("RGB", (20, 20)).save(path)
+            with self.assertRaises(CancelledError):
+                model.predict(path, None, cancel=stop)
+            self.assertEqual(executed, [0])
+            self.assertFalse(model.features or model.results)
+            self.assertFalse(any(b._forward_pre_hooks for b in blocks))
+            stop.clear()
+            self.assertEqual(model.predict(path, None, cancel=stop)["cache"], "none")
+            self.assertEqual(model.predict(path, None, cancel=stop)["cache"], "features")
+            model.proc.set_text_prompt.assert_not_called()
+            model.proc.add_geometric_prompt.assert_not_called()
+            self.assertFalse(model.results)
+            self.assertEqual(model.predict(path, "pill", cancel=stop)["encode_ms"], 0)
+            self.assertEqual(model.predict(path, "", [.1, .1, .5, .5])["cache"], "features")
+            self.assertEqual(executed, [0, 0, 1])
+            self.assertFalse(any(b._forward_pre_hooks for b in blocks))
 
     def test_one_detection_per_label(self):
         box = [0, 0, 1, 1]
