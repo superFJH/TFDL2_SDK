@@ -516,6 +516,7 @@ def collect(
     images_path=None,
     executor=None,
     compile_model=False,
+    sample_sums=None,
 ):
     if executor is None:
         executor = "threads" if backend == "tfllm-npu" else "processes"
@@ -534,17 +535,17 @@ def collect(
         from .threaded_collect import collect_threaded
 
         ranges, report = collect_threaded(
-            graph, images, threads, spatial, chip, workers, workdir, compile_model
+            graph, images, threads, spatial, chip, workers, workdir, compile_model, sample_sums
         )
     elif workers > 1:
         from .parallel_collect import collect_parallel
 
         ranges, report = collect_parallel(
-            graph, images, threads, spatial, chip, workers, workdir, images_path
+            graph, images, threads, spatial, chip, workers, workdir, images_path, sample_sums
         )
     else:
         ranges, report = _collect_single(
-            graph, images, backend, threads, spatial, chip, cuda_device
+            graph, images, backend, threads, spatial, chip, cuda_device, sample_sums
         )
         report.update(workers=1, workers_requested=1, threads=threads)
         report["execution_seconds"] = report["seconds"]
@@ -557,7 +558,7 @@ def collect(
     return ranges, report
 
 
-def _collect_single(graph, images, backend, threads, spatial, chip, cuda_device):
+def _collect_single(graph, images, backend, threads, spatial, chip, cuda_device, sample_sums=None):
     if backend not in ("torch-cpu", "torch-cuda", "tfllm-npu"):
         raise ValueError("unknown Torch calibration backend: " + backend)
     device = torch.device("cpu")
@@ -573,6 +574,8 @@ def _collect_single(graph, images, backend, threads, spatial, chip, cuda_device)
     runtime = None
     model = None
     observations = {}
+    sums = {}
+    counts = {}
 
     def observe(name, value):
         # Scalars stay on the execution device. One host transfer at the end
@@ -582,6 +585,9 @@ def _collect_single(graph, images, backend, threads, spatial, chip, cuda_device)
             if value.dtype == torch.bool
             else torch.aminmax(value)
         ).to(torch.float64)
+        if sample_sums is not None:
+            sums[name] = sums[name] + bounds if name in sums else bounds
+            counts[name] = counts.get(name, 0) + 1
         if name in observations:
             previous = observations[name]
             bounds = torch.stack(
@@ -625,6 +631,11 @@ def _collect_single(graph, images, backend, threads, spatial, chip, cuda_device)
                 raise ValueError("no calibration observations")
             names = list(observations)
             bounds = torch.stack([observations[n] for n in names]).cpu().numpy()
+            if sample_sums is not None:
+                if set(names) != set(graph.meta) or any(counts[n] != len(images) for n in names):
+                    raise ValueError("expected one observation per tensor per image")
+                totals = torch.stack([sums[n] for n in names]).cpu().numpy()
+                sample_sums.update((n, (float(lo), float(hi))) for n, (lo, hi) in zip(names, totals))
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
         invalid = ~np.isfinite(bounds).all(axis=1)

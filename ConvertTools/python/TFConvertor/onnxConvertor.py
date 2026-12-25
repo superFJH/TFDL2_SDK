@@ -10,6 +10,7 @@ from .Optimize.MergeHardSwish import MergeHardSwishOnnx
 from .Optimize.MergeHardSigmoid import MergeHardSigmoidOnnx
 from .Optimize.MergeLayerNorm import MergeLayerNormOnnx
 from .Optimize.MergeSwish import MergeSwishOnnx
+from .Optimize.MergePadConv import MergePadConvOnnx
 from .Optimize.PrepareParam import ReshapConvTransposeWeightOnnx,ReshapGemmWeightOnnx,RemoveCastOnnx
 from .Optimize.Clip2ReLUX import Clip2RuLUXOnnx
 from .Optimize.MergeBiasAdd import MergeBiasAddOnnx
@@ -769,6 +770,8 @@ class PadOpParser(OnnxParser):
     def _impl_v11(cls,*args,node:NodeConvertor):
         if node.attr.get("mode", "constant") != "constant":
             raise NotImplementedError("Pad mode {} not implemented".format(node.attr["mode"]))
+        if len(args) < 2:
+            raise NotImplementedError("legacy Pad requires private zero padding before a 2D Conv")
         if len(node.inputs) > 2 and node.inputs[2] not in ("", "ISNULL"):
             raise NotImplementedError("Pad with a non-default constant value is not implemented")
         pads = _static_tensor_value(node.graph, node.inputs[1]) if len(node.inputs) > 1 else None
@@ -946,7 +949,7 @@ class ArgParser(OnnxParser):
 class FlattenParser(OnnxParser):
     @classmethod
     def _impl_v11(cls,*args,node:NodeConvertor):
-        return Flatten2Matrix(args[0],node.attr["axis"])
+        return Flatten2Matrix(args[0],node.attr.get("axis", 1))
 
 class MaskSoftmaxParser(OnnxParser):
     @classmethod
@@ -1183,6 +1186,8 @@ class OnnxConvertor(TFConvertor):
             from .Optimize.QuantizedGraph import OptimizeQuantizedOnnx
             return OptimizeQuantizedOnnx(self, FoldStaticShapeSubgraphsOnnx, protected_parameters)
         Clip2RuLUXOnnx(self)
+        if "Pad" not in self.customNodeConvertormap and "Conv" not in self.customNodeConvertormap:
+            MergePadConvOnnx(self)
         #ReplaceDilationConv(self)
         ReshapConvTransposeWeightOnnx(self)
         ReshapGemmWeightOnnx(self)

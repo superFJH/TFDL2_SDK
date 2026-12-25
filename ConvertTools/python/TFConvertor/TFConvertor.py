@@ -57,8 +57,11 @@ class NodeConvertor(object):
     def __call__(self, *args, **kwargs)->TFSymbol:
         pass
 
-def preprocess(img,inputsize,dtype:np.dtype):
-    img = cv2.resize(img,inputsize)
+def preprocess(img,inputsize,dtype:np.dtype,image_preprocess=None):
+    if image_preprocess is None:
+        img = cv2.resize(img,inputsize)
+    else:
+        img = image_preprocess(img, inputsize, normalize=False)
     if img.ndim == 2:
         # grayscale (single channel) models: cv2 returns HxW, add the channel axis
         img = img[:, :, None]
@@ -272,10 +275,21 @@ class TFConvertor(object):
         calibration = TFCalibration(self._context,CalibrationMode.Naive)
         calibration.ConvertCalibrationFp32ToFp16()
 
-    def quantContext(self,calibration_list:list=None,quant_input:dict=None,decoderflags:DECODER_FLAGS=None,MergeConcate:bool=True, avoidtensors:tuple=(),stopquanttensors:tuple=(),calibration_backend="sdk-cpu",auto_fallback=False,calibration_options=None):
+    def quantContext(self, calibration_list: list = None, quant_input: dict = None,
+                     decoderflags: DECODER_FLAGS = None, MergeConcate: bool = True,
+                     avoidtensors: tuple = (), stopquanttensors: tuple = (),
+                     calibration_backend="sdk-cpu", auto_fallback=False,
+                     calibration_options=None, image_preprocess=None):
+        """Optional image_preprocess(image, (width, height), normalize=...) returns HWC or HW.
+
+        The streaming SDK path applies normalization in the input placeholder.
+        Range collectors request normalized pixels. Binary inputs bypass this hook.
+        """
         if calibration_backend != "sdk-cpu" or auto_fallback or calibration_options is not None:
             from .calibration_backend import quantize
-            return quantize(self,calibration_list,quant_input,decoderflags,MergeConcate,avoidtensors,stopquanttensors,calibration_backend,auto_fallback,calibration_options)
+            return quantize(self, calibration_list, quant_input, decoderflags, MergeConcate,
+                            avoidtensors, stopquanttensors, calibration_backend, auto_fallback,
+                            calibration_options, image_preprocess=image_preprocess)
         calibration = TFCalibration(self._context,CalibrationMode.Naive)
         inputs = calibration.GetInputs()
 
@@ -289,6 +303,9 @@ class TFConvertor(object):
             calibration()
         else:
             assert len(inputs) == 1, "inputs len must be 1,when run with calibration list"
+            size = (inputs[0].shape[3], inputs[0].shape[2])
+            dtype = {TFDataType.TFDL_FLOAT: np.float32,
+                     TFDataType.TFDL_FLOAT16: np.float16}.get(inputs[0].dtype, np.uint8)
             for item in calibration_list:
                 print(item)
                 if os.path.exists(item):
@@ -299,12 +316,7 @@ class TFConvertor(object):
                         img = cv2.cvtColor(img,cv2.COLOR_BGR2RGB)
                     else:
                         img = cv2.imread(item,cv2.IMREAD_GRAYSCALE)
-                    if inputs[0].dtype == TFDataType.TFDL_FLOAT:
-                        tensor = preprocess(img,inputsize=(inputs[0].shape[3],inputs[0].shape[2]),dtype=np.float32)
-                    elif inputs[0].dtype == TFDataType.TFDL_FLOAT16:
-                        tensor = preprocess(img,inputsize=(inputs[0].shape[3],inputs[0].shape[2]),dtype=np.float16)
-                    else:
-                        tensor = preprocess(img,inputsize=(inputs[0].shape[3],inputs[0].shape[2]),dtype=np.uint8)
+                    tensor = preprocess(img, size, dtype, image_preprocess)
                     inputs[0].fromNumpy(tensor)
                 else:
                     raise Exception(f"can't open {item}")

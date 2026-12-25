@@ -9,9 +9,10 @@ import numpy as np
 from .metrics import compare, passes, classification
 from .search import RecursiveRollback
 from .evaluation import create_evaluator, sdk_config
+from .ranges import RangePolicy
 
 
-def read_images(graph, paths, color, normalized_bin=None):
+def read_images(graph, paths, color, normalized_bin=None, image_preprocess=None):
     if normalized_bin:
         a = np.fromfile(normalized_bin, dtype="<f4")
         per = int(np.prod(graph.shape))
@@ -23,6 +24,7 @@ def read_images(graph, paths, color, normalized_bin=None):
 
         frames = []
         channels = graph.shape[1]
+        size = (graph.shape[3], graph.shape[2])
         if color == 2 and channels != 1:
             raise ValueError("gray decoder requires C=1")
         for path in paths or []:
@@ -33,14 +35,18 @@ def read_images(graph, paths, color, normalized_bin=None):
                 raise ValueError("cannot read " + str(path))
             if channels == 3 and color == 1:
                 image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-            image = cv2.resize(
-                image, (graph.shape[3], graph.shape[2]), interpolation=cv2.INTER_LINEAR
-            )
-            if channels == 1:
+            if image_preprocess is None:
+                image = cv2.resize(image, size, interpolation=cv2.INTER_LINEAR)
+            else:
+                image = image_preprocess(image, size, normalize=True)
+            if image.ndim == 2:
                 image = image[:, :, None]
-            frames.append(
-                ((image.transpose(2, 0, 1)[None] - graph.mean) * graph.scale)[0]
-            )
+            frame = image.transpose(2, 0, 1)
+            if frame.shape != tuple(graph.shape[1:]):
+                raise ValueError(f"invalid preprocessed image shape {frame.shape} for {path}")
+            if image_preprocess is None:
+                frame = ((frame[None] - graph.mean) * graph.scale)[0]
+            frames.append(frame)
         if not frames:
             raise ValueError("real calibration images/tensors are required")
         a = np.asarray(frames, np.float32)
@@ -182,11 +188,13 @@ def quantize(
     backend,
     auto_fallback,
     options,
+    image_preprocess=None,
 ):
     from TFDL2 import TFDataType as DT
-    from .graph import Graph, sha256
+    from .graph import Graph, refs, sha256
 
     options = dict(options or {})
+    policy = RangePolicy.from_options(options)
     if getattr(converter, "_automatic_quantized", False):
         raise ValueError(
             "rebuild the original floating converter before quantizing again"
@@ -245,6 +253,7 @@ def quantize(
         status="started",
         implementation="sdk-python-op",
         backend=backend,
+        calibration_method=policy.method,
         auto_fallback=bool(auto_fallback),
         quantization_mode="mixed-search" if auto_fallback else "sdk-standard",
         approximate_calibration=backend == "tfllm-npu",
@@ -257,11 +266,19 @@ def quantize(
     evaluator = None
     try:
         graph = Graph(converter, int(options.get("threads", 8)))
+
+        def mapped(names):
+            return {str(converter.nodeMap.get(n, n)) for n in names}
+
+        avoid_units, stop_units = mapped(avoids), mapped(stops)
+        if (avoid_units | stop_units) - set(graph.meta):
+            raise ValueError("unknown avoid/stop node")
         images = read_images(
             graph,
             calibration_list,
             int(getattr(decoderflags, "value", decoderflags) or 0),
             options.get("calibration_bin"),
+            image_preprocess=image_preprocess,
         )
         images.tofile(work / "calibration.f32")
         report.update(
@@ -278,8 +295,12 @@ def quantize(
                 for p in calibration_list
             ]
         converter.dump(str(work / "source-float"))
+        sample_sums = {} if policy.method == "mixed" else None
         if backend == "sdk-cpu":
-            ranges = graph.collect_cpu(images)
+            if sample_sums is None:
+                ranges = graph.collect_cpu(images)
+            else:
+                ranges = graph.collect_cpu_samples(images, work / "source-float.fb", sample_sums)
         elif backend in ("tfllm-npu", "torch-cpu", "torch-cuda"):
             from .torch_backend import collect
 
@@ -296,10 +317,21 @@ def quantize(
                 images_path=work / "calibration.f32",
                 executor=executor,
                 compile_model=bool(options.get("compile", False)),
+                sample_sums=sample_sums,
             )
         else:
             raise ValueError("unknown calibration backend")
 
+        if sample_sums is not None:
+            (work / "ranges-minmax.json").write_text(json.dumps(ranges, indent=2))
+            protected = {graph.input_name, *graph.outputs, *avoid_units}
+            protected.update(n for n, m in graph.meta.items() if m["dtype"] != DT.TFDL_FLOAT)
+            operations = ((c["op"], refs(c["args"]), c["outputs"]) for c in graph.calls)
+            ranges, report["range_calibration"] = policy.apply(
+                ranges, sample_sums, len(images), operations, protected, stop_units
+            )
+            if auto_fallback or options.get("external_qparams_json"):
+                (work / "ranges-mixed.json").write_text(json.dumps(ranges, indent=2))
         policy_float_units = set()
         if options.get("external_qparams_json"):
             ranges, report["external_qparams"], policy_float_units = overlay_external_qparams(
@@ -314,12 +346,7 @@ def quantize(
 
         # Without auto_fallback, retain the original SDK Quantize path and
         # its avoid/stop semantics regardless of the selected collector.
-        def mapped(names):
-            return {str(converter.nodeMap.get(n, n)) for n in names}
-
-        avoid_units, stop_units = mapped(avoids) | policy_float_units, mapped(stops)
-        if (avoid_units | stop_units) - set(graph.meta):
-            raise ValueError("unknown avoid/stop node")
+        avoid_units |= policy_float_units
         if policy_float_units - set(graph.units):
             raise ValueError("precision_policy selected a non-quantizable SDK unit")
         input_types = {graph.input_name: DT.TFDL_UINT8}
@@ -411,8 +438,6 @@ def quantize(
         protected = set()
         frontier = set(stop_units)
         for call in graph.calls:
-            from .graph import refs
-
             if frontier.intersection(refs(call["args"])):
                 protected.update(call["outputs"])
                 frontier.update(call["outputs"])

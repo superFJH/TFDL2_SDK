@@ -213,9 +213,31 @@ class Graph:
         for image in images:
             input_tensor.fromNumpy(self.raw(image))
             self.calibration()
+        return self._read_cpu_ranges(self.context)
+
+    def collect_cpu_samples(self, images, source, sums):
+        """SDK observers are cumulative. Isolate samples and keep export weights pristine."""
+        from .parallel_collect import merge_ranges
+        from .ranges import merge_sums
+
+        def observe(image):
+            context = TFContext(path=str(source))
+            calibration = TFCalibration(context, CalibrationMode.Naive, self.cpu)
+            calibration.GetInputs()[0].fromNumpy(self.raw(image))
+            calibration()
+            return self._read_cpu_ranges(context)
+
+        full = {}
+        for image in images:
+            current = observe(image)
+            full = merge_ranges([full, current] if full else [current], self.meta)
+            sums.update(merge_sums([sums, current] if sums else [current], self.meta))
+        return full
+
+    def _read_cpu_ranges(self, context):
         ranges = {}
         for name, meta in self.meta.items():
-            tensor = self.context.GetTensorByName(name)
+            tensor = context.GetTensorByName(name)
             if tensor.qmin and tensor.qmax:
                 ranges[name] = (float(tensor.qmin[0]), float(tensor.qmax[0]))
             elif meta["dtype"] != DT.TFDL_FLOAT:

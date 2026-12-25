@@ -12,6 +12,7 @@ from torch import nn
 
 from .graph import sha256
 from .parallel_collect import merge_ranges
+from .ranges import merge_sums
 
 
 def _bounds(value):
@@ -33,7 +34,8 @@ class RangeModel(nn.Module):
         return outputs, torch.stack(bounds)
 
 
-def collect_threaded(graph, images, threads, spatial, chip, workers, workdir, compile_model):
+def collect_threaded(graph, images, threads, spatial, chip, workers, workdir, compile_model,
+                     sample_sums=None):
     from .torch_backend import TorchGraph
     from tfllm.torch import NpuRuntime, optimize, optimization_report, restore
 
@@ -73,6 +75,7 @@ def collect_threaded(graph, images, threads, spatial, chip, workers, workdir, co
             indices = list(range(index, len(images), workers))
             started = time.perf_counter()
             total = None
+            sums = None
             with torch.inference_mode(), torch.autocast("cpu", enabled=False):
                 for sample in indices:
                     if stop.is_set():
@@ -84,6 +87,8 @@ def collect_threaded(graph, images, threads, spatial, chip, workers, workdir, co
                         current = torch.stack(observed)
                     else:
                         _, current = snapshot(image)
+                    if sample_sums is not None:
+                        sums = current.clone() if sums is None else sums + current
                     total = current if total is None else torch.stack(
                         (torch.minimum(total[:, 0], current[:, 0]),
                          torch.maximum(total[:, 1], current[:, 1])), dim=1
@@ -96,6 +101,8 @@ def collect_threaded(graph, images, threads, spatial, chip, workers, workdir, co
             part = dict(index=index, indices=indices, pid=os.getpid(),
                         thread_id=threading.get_ident(), samples=len(indices),
                         seconds=time.perf_counter()-started, ranges=ranges)
+            if sums is not None:
+                part["sums"] = dict(zip(names, sums.tolist()))
             if directory is not None:
                 (directory / f"thread-{index}.json").write_text(json.dumps(part, indent=2))
             return part
@@ -113,6 +120,8 @@ def collect_threaded(graph, images, threads, spatial, chip, workers, workdir, co
                     future.cancel()
                 raise
         ranges = merge_ranges([r["ranges"] for r in reports], graph.meta)
+        if sample_sums is not None:
+            sample_sums.update(merge_sums([r.pop("sums") for r in reports], graph.meta))
         coverage = optimization_report(model).to_dict()
         if not any(c["status"] == "npu" and c["count"] for c in coverage["calls"]):
             raise RuntimeError("no actual NPU calibration calls")

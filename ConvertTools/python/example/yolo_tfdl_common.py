@@ -10,11 +10,11 @@ from __future__ import annotations
 import argparse
 import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
-import onnx
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from calibration_args import add_calibration_arguments, calibration_options, read_calibration_list
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,8 @@ def _dimensions(value) -> tuple[int | None, ...]:
 
 def inspect_graph(path: str | Path) -> YoloGraphPlan:
     """Select conversion boundaries from ONNX topology and output signatures."""
+    import onnx
+
     model = onnx.load_model(str(path), load_external_data=False)
     graph = model.graph
     if not graph.output:
@@ -181,13 +183,39 @@ def _prune_to_outputs(converter, outputs):
         (name, node) for name, node in converter.nodes.items() if name in required)
 
 
+def letterbox(image, size, *, normalize=False, mean=None, std=None):
+    """Fit a decoded image into the model's (width, height) before normalization."""
+    import numpy as np
+
+    width, height = size
+    h, w = image.shape[:2]
+    ratio = min(width / w, height / h)
+    nw, nh = max(1, round(w * ratio)), max(1, round(h * ratio))
+    if (nw, nh) != (w, h):
+        import cv2
+
+        image = cv2.resize(image, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    if (nw, nh) != (width, height):
+        left, top = (width - nw) // 2, (height - nh) // 2
+        padded = np.full((height, width) + image.shape[2:], 114, dtype=image.dtype)
+        padded[top:top + nh, left:left + nw] = image
+        image = padded
+    if normalize and mean is not None and std is not None:
+        # Match the FP32 calibration files, including the rounding of direct division.
+        image = (image.astype(np.float32) - np.asarray(mean, np.float32)) / np.asarray(std, np.float32)
+    return image
+
+
 def build_parser(family: str) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=f"Convert Ultralytics {family} ONNX to TFDL")
+    parser = argparse.ArgumentParser(
+        description=f"Convert Ultralytics {family} ONNX to TFDL",
+        epilog="Calibration images use centered letterbox padding (114) before mean/std. "
+               "--calibration-bin bypasses image preprocessing.",
+    )
     parser.add_argument("--onnxpath", required=True)
     parser.add_argument("--testonnxpath", help="ONNX file for numerical verification, if different")
     parser.add_argument("--output_name", required=True)
     parser.add_argument("--input_shapes", nargs="+", action=InputShapeAction)
-    parser.add_argument("--quantimgDir")
     parser.add_argument("--cvtype", type=int, default=1, choices=(0, 1, 2))
     parser.add_argument("--mean", type=float, nargs="+")
     parser.add_argument("--std", type=float, nargs="+")
@@ -196,7 +224,8 @@ def build_parser(family: str) -> argparse.ArgumentParser:
     parser.add_argument("--fp16", action="store_true")
     parser.add_argument("--calibration-backend", default="sdk-cpu",
                         choices=("sdk-cpu", "torch-cpu", "torch-cuda", "tfllm-npu"),
-                        help="Range collector used with --check; YOLO quantization rules stay unchanged")
+                        help="Activation range collector for INT8 export")
+    add_calibration_arguments(parser)
     parser.add_argument("--calibration-threads", type=int, default=16,
                         help="Torch CPU threads shared by NPU calibration request threads")
     parser.add_argument("--calibration-workers", type=int, default=1,
@@ -209,21 +238,15 @@ def build_parser(family: str) -> argparse.ArgumentParser:
     return parser
 
 
-def convert(args: argparse.Namespace) -> YoloGraphPlan:
-    from TFDL2 import DECODER_FLAGS
+def _explicit_calibration(args):
+    return any(getattr(args, name, None) for name in
+               ("calibration_method", "calibration_list", "calibration_bin"))
+
+
+def build_yolo_converter(args):
+    """Select the raw outputs and protect the prediction and DFL boundaries."""
     from TFConvertor import OnnxConvertor
 
-    backend = args.calibration_backend
-    if not 1 <= args.calibration_threads <= 256 or args.cuda_device < 0 or args.chip < 0:
-        raise ValueError("Invalid calibration thread count or device index")
-    if not 1 <= args.calibration_workers <= 16:
-        raise ValueError("calibration-workers must be in [1,16]")
-    if args.calibration_workers != 1 and backend != "tfllm-npu":
-        raise ValueError("multiple calibration workers currently require tfllm-npu")
-    if getattr(args, "calibration_compile", False) and backend != "tfllm-npu":
-        raise ValueError("compiled calibration requires tfllm-npu")
-    if args.check and backend != "sdk-cpu" and not args.quantimgDir:
-        raise ValueError("Accelerated calibration requires real images via --quantimgDir")
     plan = inspect_graph(args.onnxpath)
     print(f"YOLO graph: Ultralytics {plan.source_version or 'unknown'}, "
           f"outputs={plan.output_names}, protected={len(plan.protected_nodes)}, "
@@ -243,11 +266,41 @@ def convert(args: argparse.Namespace) -> YoloGraphPlan:
     # order instead of exposing graph traversal order as the FB interface.
     converter._context.SetOutputs([str(converter.renames[name]) for name in plan.output_names])
 
-    if args.check:
+    if args.check or _explicit_calibration(args):
         missing = [name for name in (*plan.protected_nodes, *plan.avoid_nodes)
                    if name not in converter.nodeMap]
         if missing:
             raise ValueError(f"YOLO quantization boundaries disappeared during conversion: {missing}")
+    return converter, plan
+
+
+def convert(args: argparse.Namespace) -> YoloGraphPlan:
+    from TFDL2 import DECODER_FLAGS
+    from TFConvertor.quantization.ranges import RangePolicy
+
+    backend = args.calibration_backend
+    range_options = calibration_options(args)
+    RangePolicy.from_options(range_options)
+    explicit_calibration = _explicit_calibration(args)
+    quantize = args.check or explicit_calibration
+    image_list = getattr(args, "calibration_list", None)
+    binary = getattr(args, "calibration_bin", None)
+    if not 1 <= args.calibration_threads <= 256 or args.cuda_device < 0 or args.chip < 0:
+        raise ValueError("Invalid calibration thread count or device index")
+    if not 1 <= args.calibration_workers <= 16:
+        raise ValueError("calibration-workers must be in [1,16]")
+    if args.calibration_workers != 1 and backend != "tfllm-npu":
+        raise ValueError("multiple calibration workers currently require tfllm-npu")
+    if getattr(args, "calibration_compile", False) and backend != "tfllm-npu":
+        raise ValueError("compiled calibration requires tfllm-npu")
+    if explicit_calibration and args.fp16:
+        raise ValueError("Explicit INT8 calibration is incompatible with --fp16")
+    if quantize and (explicit_calibration or backend != "sdk-cpu") and not (
+        args.quantimgDir or image_list or binary
+    ):
+        raise ValueError("Supply --calibration-bin, --calibration-list or --quantimgDir")
+    Path(args.output_name).parent.mkdir(parents=True, exist_ok=True)
+    converter, plan = build_yolo_converter(args)
 
     if args.check:
         if not converter.verification(targetModel=args.testonnxpath or args.onnxpath):
@@ -256,22 +309,27 @@ def convert(args: argparse.Namespace) -> YoloGraphPlan:
         converter.toFp16()
     converter.dump(args.output_name)
 
-    if args.check:
-        if args.quantimgDir is None:
-            images = None  # Existing CLI behavior: random calibration.
-            print("No calibration images supplied; using random calibration")
-        else:
+    if quantize:
+        images = None
+        if image_list:
+            images = read_calibration_list(image_list)
+            if not images:
+                raise ValueError("Empty calibration image list")
+        elif args.quantimgDir:
             directory = Path(args.quantimgDir)
             images = sorted(str(path) for path in directory.iterdir()
                             if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png"})
             if not images:
                 raise ValueError(f"No calibration images found in {directory}")
+        elif not binary:
+            print("No calibration images supplied; using random calibration")
         backend_options = {}
-        if backend != "sdk-cpu":
+        if backend != "sdk-cpu" or explicit_calibration:
             backend_options = dict(
                 calibration_backend=backend,
-                auto_fallback=False,
                 calibration_options=dict(
+                    **range_options,
+                    calibration_bin=binary,
                     threads=args.calibration_threads, workers=args.calibration_workers,
                     compile=getattr(args, "calibration_compile", False),
                     cuda_device=args.cuda_device, chip=args.chip, workdir=args.quant_workdir,
@@ -280,11 +338,12 @@ def convert(args: argparse.Namespace) -> YoloGraphPlan:
             )
         converter.quantContext(
             calibration_list=images, decoderflags=DECODER_FLAGS(args.cvtype),
+            image_preprocess=partial(letterbox, mean=args.mean, std=args.std) if images else None,
             MergeConcate=False, avoidtensors=plan.avoid_nodes,
             stopquanttensors=plan.protected_nodes,
             **backend_options,
         )
-        if backend != "sdk-cpu":
+        if backend_options:
             print(f"Calibration report: {converter._quant_workdir}/report.json", flush=True)
         if args.fp16:
             converter.toFp16()
@@ -294,3 +353,7 @@ def convert(args: argparse.Namespace) -> YoloGraphPlan:
 
 def main(family: str) -> None:
     convert(build_parser(family).parse_args())
+
+
+if __name__ == "__main__":
+    main("YOLO")

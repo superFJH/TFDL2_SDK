@@ -1,6 +1,7 @@
 # SDK 原生自动量化
 
-转换入口仍是 `onnx2tfdl.py`，旧的 `quantContext()` 用法继续支持。
+通用模型使用 `onnx2tfdl.py`，YOLO 检测与分割使用 `example/yolo_tfdl_common.py` 或对应系列的示例脚本。
+两类入口都通过 `quantContext()` 使用公共校准后端。
 自动路径复用 SDK Python 的构图、校准、权重量化、执行和 FB 导出，不再依赖
 `NPU40TQuantize/`、额外 FlatBuffer schema 或独立 C++ 辅助程序。
 
@@ -37,16 +38,108 @@ python3 onnx2tfdl.py \
 `--calibration-backend` 可选 `sdk-cpu`、`torch-cpu`、`torch-cuda`、`tfllm-npu`。
 校准数据三选一：图片目录、`--calibration-list` 图片路径列表，或
 `--calibration-bin` 已预处理的小端 float32 `[N,C,H,W]` 文件。bin 不会再次除以 255。
-图片按输入尺寸 INTER_LINEAR resize，`cvtype=0/1/2` 分别为 BGR/RGB/灰度，
+`onnx2tfdl.py` 按输入尺寸直接用 INTER_LINEAR 缩放图片，`cvtype=0/1/2` 分别为 BGR/RGB/灰度，
 遵循原转换器的 `(pixel-mean)/std`。目录分组均衡抽样，固定种子可用 `--seed` 设置。
 
 当前图像流程要求单个固定 FP32 NCHW 输入、batch1、C=1 或 3。
 `--fp16` 不与这条 FP32 参考守卫流程混用；回退恢复原始 FP32 权重和激活精度，
 支持的浮点算子仍可由运行时动态量化送 NPU。
 
-## 后端与自动回退
+## 通用混合范围校准
 
-省略 `--auto-fallback` 时，仅用所选后端采集 MinMax，
+用 `--calibration-method mixed` 抑制少数校准样本的极值对整层量化步长的影响。
+分类、检测及其他符合上述输入约束的图像模型都可以使用。默认保留 MinMax 和旧命令行为。
+显式指定 `--calibration-method minmax` 或 `mixed` 都会使用真实校准数据并导出 INT8 FB。
+单独使用混合校准只改变激活范围，不添加推理算子，不增加浮点回退层。
+
+```sh
+# 通用模型。使用与模型训练一致的预处理，下面以 RGB / 255 为例。
+python3 onnx2tfdl.py \
+  --onnxpath model.onnx --output_name out/model \
+  --mean 0 0 0 --std 255 255 255 --cvtype 1 \
+  --calibration-list calibration.txt --calibration-backend torch-cpu \
+  --calibration-method mixed --quant-workdir out/mixed
+```
+
+保持校准样本、预处理、后端和线程数相同，分别用 `minmax` 和 `mixed` 对照。
+请给两次导出指定不同的输出名和空工作目录。分类模型可以同时加
+`--validation-bin val.f32 --validation-labels labels.json` 查看独立验证集的 Top-1。
+建议直接检查业务指标。例如在 1,000 张 ImageNet 验证图上，MobileNetV2 和
+EfficientNet-B0 的 Top-1 分别提高 7.2、8.7 个百分点，ResNet50v1 的余弦提高，
+Top-1 却下降了 1.1 个百分点。该结果仅适用于这组模型和数据。
+
+### 计算与保护规则
+
+每个张量同时记录全局最小值、最大值和逐样本最小值、最大值的和。
+两端独立计算 `w × 全局极值 + (1 − w) × 逐样本极值均值`。
+
+| 参数 | 用法 |
+|---|---|
+| `--calibration-minmax-weight` | `mixed` 下的全局权重，范围 0 到 1，默认 0.35。设为 0 使用逐图均值，设为 1 使用全局极值，SiLU 规则仍可生效 |
+| `--no-silu-clip` | 关闭下述 SiLU 输入裁剪。与权重 1 同用时可核对 MinMax 范围 |
+
+- 输入、输出、非浮点张量、手动避开和停止量化的张量保留全局范围。停止点的直接输入
+  及其经过 Concat 拼接的分支也受保护。对末端视图变换、Sigmoid 或 Softmax 回溯保护其输入。
+- Sigmoid、HardSigmoid、Softmax 输出，以及全局跨度小于 1 或均值跨度不超过 0.001
+  的张量保留原范围。规则使用 SDK 算子类型和连接关系，不依赖模型名或层编号。
+- 对其余张量，只有唯一消费者为 SiLU（SDK Swish），并且逐图均值范围跨过
+  `−6`（下界 ≤ −6 < 上界）时，才把混合下界设为 −6。多分支共用的激活仍可混合，
+  不施加该下限。
+- `sdk-cpu` 的原生观察器会累计极值。混合模式从同一个浮点 FB 为每个样本独立初始化观察器，
+  增加转换时间。Torch 后端一次前向收集两种统计量，CUDA 保持设备端累计。
+  `tfllm-npu` 对各分片的极值总和求和，再除以样本总数。
+
+`report.json` 中 `calibration_method` 标记算法，混合模式的 `range_calibration` 记录权重、
+受保护的张量、SiLU 裁剪列表和调整张量数。`ranges-minmax.json` 保存原始全局范围，
+`ranges.json` 保存提交给 SDK 的范围。与回退或外部参数组合时，另存
+`ranges-mixed.json`，用于查看范围合并和外部覆盖前的结果。外部 QDQ 显式映射优先。
+
+Python 调用使用 `converter.quantContext(calibration_list=paths, calibration_backend="torch-cpu",
+calibration_options={"calibration_method": "mixed", "calibration_minmax_weight": 0.35})`。
+加 `auto_fallback=True` 会从这套范围开始搜索。校准不会使用验证集选择参数。
+
+## YOLO 专用转换与量化
+
+`example/yolo_tfdl_common.py` 可以直接运行。`example/yolov5_tfdl.py`、
+`example/yolov8_tfdl.py`、`example/yolo11_tfdl.py` 和 `example/yolo26_tfdl.py`
+也调用这套逻辑。脚本从 ONNX 图结构识别预测头和 DFL 投影，
+在需要时截取 TopK 或 NMS 之前的输出。部署端要按照实际输出形状接回筛选或 NMS。
+
+```sh
+python3 example/yolo_tfdl_common.py \
+  --onnxpath yolo26n.onnx --output_name out/yolo26n \
+  --input_shapes images:1,3,640,640 --mean 0 0 0 --std 255 255 255 \
+  --calibration-method mixed --calibration-backend torch-cpu \
+  --quantimgDir ./calibration_images --quant-workdir out/yolo26n-work
+```
+
+- 只传模型和输出名时导出浮点 FB。显式指定校准方法、图片列表或二进制输入时，
+  还会生成 `out/yolo26n.quant.fb`。加 `--check` 可先做 ONNX 和浮点 FB 的数值校验。
+  旧的 `--check --quantimgDir DIR` 命令仍可用。
+- `--quantimgDir` 按文件名排序读取目录顶层的 JPEG 和 PNG 图片，也可用
+  `--calibration-list cal.txt` 按行指定图片，列表中的相对路径以列表所在目录为准。
+  两种入口都使用 letterbox，按模型输入宽高等比缩放（INTER_LINEAR），
+  居中填充像素值 114。补边为奇数时，右侧或下侧多补一个像素。
+- 默认读取 RGB。补边后按模型的 `--mean` 和 `--std` 做归一化。上例将像素除以 255，
+  如果模型内已经包含这一操作，应省略这两个参数。部署时应使用相同的预处理方式。
+  也可以用 `--calibration-bin cal.f32` 直接传入处理好的 FP32 NCHW 张量，
+  脚本会跳过图片解码、缩放、补边和归一化。
+- 专用脚本通过 `stopquanttensors` 保护预测头后面的解码路径，通过
+  `avoidtensors` 保护 DFL 投影，并设 `MergeConcate=False`。这些边界在 MinMax
+  和 mixed 下都生效，直接调用 SDK 量化，不搜索浮点回退层。
+- 在检测模型上，应分别检查框坐标、分类分数和业务 AP。若框与分数共用同一输出
+  UINT8 量化范围，分数可能全部量化为零，整体输出余弦仍可能很高。
+
+### 其他需要特殊处理的模型
+
+为模型单独编写转换脚本，负责选择输出、确定量化边界、设置后处理并验证任务指标。
+公共层复用 `calibration_args.py` 的校准参数和 `quantContext()` 接口。
+需要保留浮点的算子及量化停止点由脚本传入。通用入口保留余弦回退和 NNCF，
+公共校准代码不依赖示例脚本。
+
+## 常规后端与余弦自动回退
+
+省略 `--auto-fallback` 时，用所选后端采集激活范围（默认 MinMax），
 把范围写回 SDK，然后直接调用原来的 `TFCalibration.Quantize` 导出，
 不重建混合图、不运行候选搜索、不添加自动浮点回退。Python 手动指定的
 `avoidtensors`、`stopquanttensors` 仍交给原生 Quantize 处理。
@@ -121,7 +214,7 @@ NPU 校准默认使用 native 卷积和单进程请求线程，无需额外选�
 `--calibration-threads` 是进程内共享的 CPU/Torch 线程数；所有请求线程使用 `--chip`
 指定的同一 NPU。样本按索引分片，各请求线程共享只读 Torch 图、权重和 NPU runtime，
 分别收集统计，最后逐张量合并各分片的最小值和最大值，再执行原生量化。
-当前实现针对 MinMax 收集；stop/avoid、自动回退和最终 SDK Quantize 的规则保持不变。
+混合校准还会合并逐图极值之和。stop/avoid、自动回退和最终 SDK Quantize 的规则保持不变。
 
 ```sh
 # 数据较多时：4 个请求线程，共享 16 个 Torch CPU 线程
@@ -171,7 +264,7 @@ YOLO 例子也支持这两个参数。Python API 使用
 NPU 校准默认使用一个只读 Torch 模型和一个 NPU runtime，
 每个 worker 是一个请求线程；`--calibration-threads 16` 在主线程设置一次，
 不会在各请求之间反复修改 Torch 的全局线程配置。
-每个线程保留自己的样本分片与逐层统计，全部请求完成后合并 MinMax。
+每个线程保留自己的样本分片与逐层统计，全部请求完成后合并 MinMax 和可选的逐图极值之和。
 任一线程失败会停止剩余样本，并等待在途原生调用结束后关闭 runtime。
 卷积默认走 native；命令行不再提供卷积路径与执行器选择参数。
 
@@ -479,7 +572,7 @@ NNCF ONNX 校准由 **NNCF 自己的 ORT CPU 后端**执行，采用库默认线
 `--calibration-threads` 在这条路径中只控制额外的 ORT/TFDL 输出校验。
 NNCF 路径不使用 `--calibration-backend torch-cpu/torch-cuda/tfllm-npu`。
 也不能与 `--auto-fallback`、`--external-qparams-json`、`--fp16`、`--fuse-se-block`、
-`--stoptensor` 或编译校准组合；这些配置会明确报错。
+`--stoptensor`、`--calibration-method` 或编译校准组合，这些配置会明确报错。
 SEBlock 及其普通转换流程继续保留。
 
 ### 导出结果与检查

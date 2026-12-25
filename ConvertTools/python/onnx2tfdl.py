@@ -8,6 +8,8 @@ import os
 from typing import Dict, List, Union
 from pathlib import Path
 import random
+from calibration_args import add_calibration_arguments, calibration_options, read_calibration_list
+from TFConvertor.quantization.ranges import RangePolicy
 
 
 class InputShapeAction(argparse.Action):
@@ -36,9 +38,7 @@ class InputShapeAction(argparse.Action):
 def calibration_images(args):
     """Use the same deterministic image selection for SDK and NNCF PTQ."""
     if args.calibration_list:
-        base = Path(args.calibration_list).resolve().parent
-        return [str((base / Path(s.strip()).expanduser()).resolve())
-                for s in Path(args.calibration_list).read_text().splitlines() if s.strip()]
+        return read_calibration_list(args.calibration_list)
     if not args.quantimgDir:
         return None
     extensions = {".jpg", ".jpeg", ".png", ".bmp"}
@@ -65,9 +65,16 @@ def from_onnx(args):
     assert args.onnxpath is not None
     destination = Path(args.output_name).expanduser()
     destination.parent.mkdir(parents=True, exist_ok=True)
+    range_options = calibration_options(args)
+    RangePolicy.from_options(range_options)
+    explicit_calibration = getattr(args, "calibration_method", None) is not None
     if getattr(args, 'nncf', False):
         from TFConvertor.quantization.nncf_backend import convert_with_nncf
         return convert_with_nncf(args, destination, calibration_images)
+    if explicit_calibration and not (
+        args.calibration_bin or args.calibration_list or args.quantimgDir
+    ):
+        raise ValueError("supply --calibration-bin, --calibration-list or --quantimgDir")
     convertor = OnnxConvertor(destination.name)
     convertor.load(args.onnxpath, stoptensor=args.stoptensor)
     if args.fuse_se_block:
@@ -91,6 +98,7 @@ def from_onnx(args):
     convertor.buildTFmodel(inputshape=args.input_shapes, std=args.std, mean=args.mean)
     if (
         args.calibration_backend != "sdk-cpu"
+        or explicit_calibration
         or args.auto_fallback
         or args.calibration_list
         or args.calibration_bin
@@ -106,6 +114,7 @@ def from_onnx(args):
         convertor.dump(str(destination))
         imglist = calibration_images(args)
         options = dict(
+            **range_options,
             source_onnx=args.onnxpath,
             calibration_bin=args.calibration_bin,
             threads=args.calibration_threads,
@@ -201,7 +210,6 @@ if __name__ == "__main__":
     parser.add_argument(
         "--stoptensor", type=str, nargs="+", help="模型转化停止节点名称", default=None
     )
-    parser.add_argument("--quantimgDir", type=str, help="使用的量化图片集的文件夹地址")
     parser.add_argument(
         "--cvtype",
         type=int,
@@ -228,17 +236,12 @@ if __name__ == "__main__":
         default="sdk-cpu",
         help="range collector and auto-fallback reference/candidate evaluator; exported FB is audited by the SDK",
     )
+    add_calibration_arguments(parser)
     parser.add_argument(
         "--cuda-device",
         type=int,
         default=0,
         help="visible CUDA device index for torch-cuda (separate from --chip)",
-    )
-    parser.add_argument(
-        "--calibration-list", help="one image per line, relative to this file"
-    )
-    parser.add_argument(
-        "--calibration-bin", help="already normalized float32 NCHW samples"
     )
     parser.add_argument("--calibration-count", type=int, default=20)
     parser.add_argument("--calibration-threads", type=int, default=8)
@@ -307,16 +310,6 @@ if __name__ == "__main__":
     ):
         parser.error(
             "--max-accuracy-loss requires validation labels and a finite nonnegative value"
-        )
-    if (
-        sum(
-            bool(v)
-            for v in (args.calibration_bin, args.calibration_list, args.quantimgDir)
-        )
-        > 1
-    ):
-        parser.error(
-            "choose one calibration source: --calibration-bin, --calibration-list, or --quantimgDir"
         )
     try:
         from_onnx(args)

@@ -12,6 +12,8 @@ import tempfile
 import time
 from types import SimpleNamespace
 
+from .ranges import merge_sums
+
 _WORKER_LAUNCHER = """
 import json, sys
 from pathlib import Path
@@ -73,7 +75,8 @@ def _stop(processes):
 
 
 def collect_parallel(
-    graph, images, threads, spatial, chip, workers, workdir=None, images_path=None
+    graph, images, threads, spatial, chip, workers, workdir=None, images_path=None,
+    sample_sums=None,
 ):
     started = time.perf_counter()
     requested = workers
@@ -121,6 +124,7 @@ def collect_parallel(
         for index in range(workers):
             config = dict(
                 index=index,
+                collect_sums=sample_sums is not None,
                 workers=workers,
                 threads=threads,
                 spatial=spatial,
@@ -176,6 +180,8 @@ def collect_parallel(
                 raise ValueError("worker did not collect its complete sample shard")
             reports.append(part["report"])
         ranges = merge_ranges([p["ranges"] for p in parts], graph.meta)
+        if sample_sums is not None:
+            sample_sums.update(merge_sums([p["sums"] for p in parts], graph.meta))
         versions = {(r["torch_version"], r["runtime_library_sha256"]) for r in reports}
         if len(versions) != 1:
             raise ValueError(
@@ -234,6 +240,7 @@ def worker(config):
         config["images"], dtype=np.float32, mode="r", shape=tuple(config["shape"])
     )
     indices = list(range(config["index"], len(images), config["workers"]))
+    sums = {} if config.get("collect_sums") else None
     ranges, report = collect(
         graph,
         images[config["index"] :: config["workers"]],
@@ -241,6 +248,7 @@ def worker(config):
         config["threads"],
         config["spatial"],
         config["chip"],
+        sample_sums=sums,
     )
     output = Path(config["output"])
     temporary = output.with_suffix(".tmp")
@@ -248,6 +256,7 @@ def worker(config):
         json.dumps(
             dict(
                 ranges=ranges,
+                sums=sums,
                 report=report,
                 indices=indices,
                 pid=os.getpid(),

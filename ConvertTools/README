@@ -106,9 +106,10 @@ model.quant.fb
 
 ## 2. YOLO 模型转换
 
-YOLO 的检测头、DFL 和 NMS 后处理具有版本差异。建议使用对应的专用脚本，而不是直接调用通用转换器：
+YOLO 的检测头、DFL 和 NMS 后处理具有版本差异。以下入口都可独立运行，共用相同的命令行参数、图片预处理和检测头保护逻辑。
 
 ```text
+ConvertTools/python/example/yolo_tfdl_common.py
 ConvertTools/python/example/yolov5_tfdl.py
 ConvertTools/python/example/yolov8_tfdl.py
 ConvertTools/python/example/yolo11_tfdl.py
@@ -134,7 +135,9 @@ python ConvertTools/python/example/yolov8_tfdl.py \
   --input_shapes images:1,3,640,640 \
   --detectOnly \
   --check \
+  --calibration-method mixed \
   --quantimgDir ./calibration_images \
+  --mean 0 0 0 --std 255 255 255 \
   --cvtype 1
 ```
 
@@ -142,7 +145,11 @@ python ConvertTools/python/example/yolov8_tfdl.py \
 
 - 脚本保留 `--detectOnly` 以兼容旧命令；实际保护节点由 ONNX 图结构自动识别。检测和分割图会分别保护其存在的检测头分支，DFL 投影卷积也由 Softmax→Transpose→Conv 结构识别。
 - 对 YOLO26 的 `nms=False` 或图内 NMS 输出，脚本在框与类别分数进入筛选前截断，交给部署端后处理。推荐以 `nms=None, simplify=False` 导出原始预测图；新版 Ultralytics 的 `nms=False` 会选择另一套检测头，输出语义不同。部署端应读取实际 FB 输出形状。
-- 量化校准目录须包含 JPEG 或 PNG 图片；`--check` 会先做 ONNX/TFDL 数值校验，失败时不生成量化 FB。
+- `--quantimgDir` 读取目录顶层的 JPEG 和 PNG 图片，也可用 `--calibration-list` 指定图片列表。YOLO 脚本默认用 letterbox 等比缩放到模型输入尺寸，居中补边，填充值为 114。
+- 示例将 RGB 像素在补边后除以 255。若模型内已有归一化，请省略 `--mean` 和 `--std`。传入预处理后的 FP32 NCHW 文件 `--calibration-bin` 时会跳过图片预处理。
+- `--check` 会先做 ONNX/TFDL 数值校验，失败时不生成量化 FB。
+- 示例中的 `mixed` 调整激活范围，默认校准方法仍为 MinMax。YOLO 专用脚本直接量化，不执行自动回退搜索。
+- 对于 `Example/yolov5/yolov5su.onnx` 这样的动态导出图，建议先固定输入尺寸并折叠常量。实测该模型仅传 `--input_shapes` 时，SDK 校准仍会在动态网格计算处报错。将输入固定为 `1,3,640,640` 后用 ONNX Runtime 的 `ORT_ENABLE_BASIC` 优化，再用 `--onnxpath` 指定优化后的模型、`--testonnxpath` 指定原始模型，可通过 `--check` 并完成 mixed 量化。
 - 分割 FB 的输出顺序与 ONNX 一致：先检测张量，后 mask 原型。mask 原型可能是 UINT8；`Example/AnnotationStudio/check_fb.py` 生成的元数据记录其量化 `scale` 和 `zero_point`，部署端需据此还原浮点值。
 - 一些 NMS、解码或 DFL 后处理在 ONNX 中较慢，也不适合放到 NPU。可以只转换主干和检测头，在 C++ 侧完成后处理。
 - 如果遇到未识别的导出布局，脚本会报告具体错误并提示重新导出；可以用 Netron 查看 ONNX 输出，再在 `yolo_tfdl_common.py` 中增加对应布局规则。

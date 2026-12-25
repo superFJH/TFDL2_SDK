@@ -162,6 +162,8 @@ def convert_with_nncf(args, destination, select_images):
             incompatible.append('--' + option.replace('_', '-'))
     if args.calibration_backend != 'sdk-cpu' or args.calibration_workers != 1:
         incompatible.append('--calibration-backend/--calibration-workers')
+    if getattr(args, 'calibration_method', None) is not None:
+        incompatible.append('--calibration-method')
     if incompatible:
         raise ValueError('--nncf uses its own ONNX PTQ; incompatible options: ' + ', '.join(incompatible))
     nncf = load_nncf()
