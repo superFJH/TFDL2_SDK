@@ -6,8 +6,7 @@ base_dir=$(
 )
 cd "${base_dir}" || exit
 
-cp ../../tfsmi /usr/local/bin/tfsmi
-cp ../../tfsmbios /usr/local/bin/tfsmbios
+bash ../../install_tools.sh || exit 1
 
 output_path=result/$1
 

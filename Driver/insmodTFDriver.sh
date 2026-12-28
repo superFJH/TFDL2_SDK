@@ -13,6 +13,7 @@ driver_dir="${base_dir}/driver/tfacc2"
 helper_name="tf_hugepage_register"
 
 build_and_install_helper() {
+  bash "${base_dir}/install_tools.sh" || return 1
   if ! (cd "${driver_dir}" && make "${helper_name}"); then
     echo "Failed to build ${helper_name}." >&2
     return 1

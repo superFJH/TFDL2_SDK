@@ -23,7 +23,7 @@
 #include <linux/wait.h>
 //#include <asm/outercache.h>
 
-#define DRIVER_VERSION          "0.9.1"
+#define DRIVER_VERSION          "0.9.2"
 #ifdef CONFIG_ACPI
 #define MODNAME                 "tfacc2_ACPI"
 #else
@@ -92,7 +92,7 @@ static void __exit tf_cleanup_module(void);
 #endif
 
 #define TF_MAGIC 'x'
-#define TF_MAX_NR 16
+#define TF_MAX_NR 17
 #define TF_BUF_CLEAR        _IO(TF_MAGIC, 0)
 #define TF_BUF_RESET        _IO(TF_MAGIC, 8)
 #define TF_BUF_CREATE       _IOWR(TF_MAGIC, 0, struct tf_buf_io_param *)
@@ -122,6 +122,7 @@ static void __exit tf_cleanup_module(void);
 #include "tfacc_cache_uapi.h"
 #include "tfacc_address_uapi.h"
 #include "tfacc_model_pool_uapi.h"
+#include "tfacc_health_uapi.h"
 
 #define TFACC_REG_CNT 						8
 
@@ -202,6 +203,14 @@ struct tf_cache_pair {
     wait_queue_head_t idle;
 };
 
+/* Protected by app_mutex. Timeout evidence survives release of the lease. */
+struct tf_core_health {
+    u64 timeout_ns;
+    u64 reset_total;
+    u32 wait_ms;
+    u32 lease;
+};
+
 ////@brief device
 struct tf_device {
     spinlock_t lock;
@@ -243,6 +252,7 @@ struct tf_device {
     /// 每个TFACC目前被哪个TGID占用
     int holdTFACCTgid[MAX_TFACC_CNT];
     struct tf_cache_pair cache_pair[MAX_TFACC_CNT / 2];
+    struct tf_core_health health[MAX_TFACC_CNT];
 };
 
 struct tf_buf_io_param{

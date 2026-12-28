@@ -1,11 +1,13 @@
 # TFACC2 Linux 驱动源码导读
 
-> 对应驱动版本：`0.9.1`\
+> 对应驱动版本：`0.9.2`\
 > 主要源码：[tfacc2.c](./tfacc2.c)、[tfacc2.h](./tfacc2.h)、
 > [tfacc_hugepage_uapi.h](./tfacc_hugepage_uapi.h)、
 > [tfacc_cache_uapi.h](./tfacc_cache_uapi.h)、[tfacc_cache_runtime.h](./tfacc_cache_runtime.h)、
 > [tfacc_address_uapi.h](./tfacc_address_uapi.h)、
 > [tfacc_model_pool_uapi.h](./tfacc_model_pool_uapi.h)、
+> [tfacc_health_uapi.h](./tfacc_health_uapi.h)、[tfacc_health.h](./tfacc_health.h)、
+> [tfacc_monitor.h](./tfacc_monitor.h)、
 > [tf_hugepage_register.c](./tf_hugepage_register.c)
 
 这份文档面向第一次接触 Linux 驱动的读者。目标不是只描述“代码做了什么”，
@@ -15,7 +17,7 @@
 
 - `tfacc2.c` 中当前所有有效函数；
 - `tf_hugepage_register.c` 中所有函数；
-- `tfacc2.h`、四个 UAPI 头文件、Makefile 和安装脚本；
+- `tfacc2.h`、五个 UAPI 头文件、Makefile 和安装脚本；
 - TFEngine 中与 64 位地址、高位寄存器、成对锁和 cache invalid 相关的桥接代码；
 - 当前实现的已知风险和后续重构建议。
 
@@ -220,6 +222,9 @@ return error
 | `tfacc_cache_runtime.h` | 核对交接、地址复用和显式缓存失效的互斥 |
 | `tfacc_address_uapi.h` | 共享 L1 高位地址 ABI |
 | `tfacc_model_pool_uapi.h` | 构建期同一高位模型池分配 ABI |
+| `tfacc_health_uapi.h` | SDK 队列超时上报 ABI |
+| `tfacc_health.h` | 故障隔离、核对软复位和自检 |
+| `tfacc_monitor.h` | 监控与维护的 sysfs 属性 |
 | `tf_hugepage_register.c` | 用户态 HugePage 管理工具 |
 | `Makefile` | Kbuild 模块和用户态工具构建规则 |
 | `build_driver.sh` | 制作临时构建目录并安装模块 |
@@ -231,7 +236,7 @@ return error
 
 ### 4.1 模块元数据和调试宏
 
-- `DRIVER_VERSION` 是模块版本，当前为 `0.9.1`；
+- `DRIVER_VERSION` 是模块版本，当前为 `0.9.2`；
 - `MODULE_AUTHOR/DESCRIPTION/LICENSE/VERSION` 会进入 `.ko` 元数据；
 - `DPRINTK` 仅在定义 `TF_DEBUG` 时输出；
 - `assert` 和 `DASSERT2` 也是调试日志，不会像用户态 `assert()` 那样终止执行。
@@ -355,9 +360,10 @@ UAPI 头文件同时被工具/Engine 和驱动理解。字段使用 `__u32/__u64
 | `TF_SET_ADDRESS_HIGH` | 13 | 写 | 设置某个 TFACC pair 的 L1 地址高位 |
 | `TF_MODEL_POOL_ALLOC` | 14 | 双向 | 从同一 high 返回一个模型池 mmap 段 |
 | `TF_MODEL_POOL_FREE` | 15 | 写 | 按 mmap ID 归还一个模型池段 |
+| `TF_REPORT_TIMEOUT` | 16 | 写 | 持锁者上报队列 0 等待结果超时，驱动锁存故障并隔离核对 |
 
 相同 NR 不一定冲突，因为 ioctl 命令值还编码方向和参数大小，`switch` 比较的是完整
-命令值。`TF_MAX_NR = 16` 表示允许的最大 NR 是 15。
+命令值。`TF_MAX_NR = 17` 表示允许的最大 NR 是 16。
 
 ### 5.2 HugePage UAPI
 
@@ -893,6 +899,25 @@ chip 和 ID。越过末尾返回 `-ENOENT`，用户工具用它作为列表结�
 - `p[3+i]`：TFACC i 近 15 秒利用率，千分比；
 - 不存在的 TFACC 为 `-1`。
 
+上述利用率以持有驱动锁的时间计算。前三项为各核千分值之和，计算节点平均占比时
+还要除以 `1000 × 有效核数`。`tf_collect_app_usage()` 在 `app_mutex` 下更新和汇总
+时间桶，三个窗口均计入当前秒。ioctl 在解锁后复制结果。
+
+#### tfsmi 节点监控
+
+`tfacc_monitor.h` 给 `thinkforce0` 增加了只读的 `tfsmi/{status,pending,axi,progress}`。
+通过 sysfs 采集不调用设备的 `tf_open()` 和 `tf_release()`。`progress` 每行对应一个全局核，
+依次为队列 0 命令头、命令尾、结果确认头、加锁代数、成功维护复位数、核对隔离标志和
+SDK 已锁存的超时毫秒数。SDK 的 `TF_REPORT_TIMEOUT` 参数见 `tfacc_health_uapi.h`。
+驱动检查 TGID、队列目标和结果确认状态，拒绝过期上报。SDK 超时核对沿用
+`cache_pair.faulted`，直至复位和自检完成才允许重新加锁。
+
+仅宿主机管理员可写 `tfsmi/reset` 和 `tfsmi/self_test`，内容为全局核号或 `all`。
+`tfacc_health.h` 在 `tf_memory_mutex` 下确认没有打开的设备文件，保持互斥直至操作完成。
+`tf_monitor_mutex` 串行化维护、最后关闭时的硬件清理和监控寄存器读取。每次按核对操作，
+只使用初始化时已区分芯片的映射。全量操作中途失败时保留先前成功的核对。具体约束见
+[tfsmi 使用说明](../../TFSMI.md)。
+
 ### 13.5 打开进程列表函数
 
 #### `push_pid()`
@@ -971,7 +996,7 @@ chip 和 ID。越过末尾返回 `-ENOENT`，用户工具用它作为列表结�
 2. 重置当前 TGID 或全部内存池 owner/offset；
 3. 删除对应 `kbuf` 元数据；
 4. 释放当前 TGID 的全部 TFACC 锁和 PID 记录；
-5. 最后一个打开者关闭时对 lite TFACC 做软件复位并重新 enable cache。
+5. 最后一个打开者关闭时跳过已隔离核对，对健康的 Lite 核进行软件复位，重新初始化健康核对的缓存。缓存 ACK 超时会隔离对应核对。
 
 因为驱动按 close 回收整个 TGID 的大块，TFEngine 的辅助 fd 被设计成进程生命周期内
 保持打开，避免运行期间关闭某个辅助 fd 触发旧 release 语义。
@@ -1290,7 +1315,9 @@ chip、物理/DMA 地址、已用容量和 owner。
 
 ### 15.2 `build_driver.sh`
 
-- 把 `tfsmi/tfsmbios` 安装到 `/usr/local/bin`；
+- 调用 `../../install_tools.sh`，用项目的 `tfsmi` 和 `tfsmbios` 覆盖
+  `/usr/local/bin` 下的同名命令。前者采集运行负载，后者读取板级信息，见
+  [两个工具的使用说明](../../TFSMI.md)；
 - 创建隔离的 `result[/IP]` 构建目录；
 - 复制驱动源码进去；
 - 读取发行版名称到 `LINUX_VERSION`；
@@ -1300,7 +1327,8 @@ chip、物理/DMA 地址、已用容量和 owner。
 
 #### `build_and_install_helper()`
 
-在源码目录编译 `tf_hugepage_register`，再以 0755 权限安装到 `/usr/bin`。
+先调用 `install_tools.sh` 更新监控工具，再在源码目录编译 `tf_hugepage_register`，
+以 0755 权限安装到 `/usr/bin`。
 
 #### `build_and_install_driver()`
 
@@ -1553,13 +1581,11 @@ volatile 指针。建议改为：
 - helper 返回 errno；
 - 上层初始化失败时停止 probe，而不是继续访问。
 
-### 18.3 spinlock 内执行慢操作
+### 18.3 最后关闭时的硬件操作
 
-`tf_release()` 的最后用户分支持有 `dev->lock` 时调用 `ioremap`、cache enable 和无
-超时轮询。这些操作可能睡眠或耗时，不应放在 spinlock 临界区。
-
-建议 spinlock 只保护 `isBusy` 和 `last_user` 判定，释放 spinlock 后再做硬件操作；
-如要防止并发 open，使用更高层 mutex/状态机。
+0.9.2 的 `tf_release()` 使用 `dev->lock` 保护 `isBusy` 和 `last_user` 判定。
+`tf_last_close()` 在释放 spinlock 后使用常驻映射和有超时的 ACK 轮询。
+`tf_memory_mutex` 覆盖整个关闭过程，防止并发打开设备或执行维护操作。
 
 ### 18.4 无超时硬件轮询
 
@@ -1607,9 +1633,7 @@ gen_pool 或 bitmap allocator。
 ### 18.11 多 chip 路径需要专项审查
 
 - `tf_ioctl_reset()` 只使用 chip 0 固定地址；
-- `tfacc_full_acp()` 对特殊 ACP base 的相等判断没有消除 `chipGap`；
-- 初始化高位公式包含 `0x80 / (chips / 2)`，假设实际机器不会是 `chips == 1`；
-- close 路径重新 enable cache 时部分地址没有加 `gap`。
+- `tfacc_full_acp()` 对特殊 ACP base 的相等判断没有消除 `chipGap`。
 
 这些问题在当前硬件拓扑可能没有触发，但扩展到新板型前应逐项对照寄存器手册测试。
 

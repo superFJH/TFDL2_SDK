@@ -1,0 +1,698 @@
+#!/usr/bin/env python3
+"""NPU40T node monitor for tfacc2. Python 3.8+, standard library only."""
+
+import argparse
+import errno
+import fcntl
+import json
+import mmap
+import os
+import random
+import struct
+import sys
+import threading
+import time
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+SYSFS = Path("/sys/class/thinkforce_class/thinkforce0/tfsmi")
+DEVICE = "/dev/thinkforce0"
+PER_CHIP = 8
+WINDOWS = ("15s", "60s", "300s")
+# cache.h uses byte offsets. R and W are data-side counters, never add AR/AW
+# or the upstream P* counters to M0/M1.
+AXI_OFFSETS = (0x118, 0x11c, 0x108, 0x10c)
+
+
+def check(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+@dataclass
+class Status:
+    clients: int
+    totals: tuple
+    locked: list
+    owners: list
+    pools: list
+
+    def validate(self, cores):
+        check(cores in (8, 16, 32) and len(self.locked) == len(self.owners) == cores
+              and len(self.pools) == cores // PER_CHIP, "invalid tfacc2 topology")
+        check(0 <= self.clients <= 64 and len(self.totals) == 3
+              and all(0 <= n <= cores * 1000 for n in self.totals)
+              and all(0 <= n <= 1000 for n in self.locked), "invalid TF_READ_APP_USAGE")
+        for capacity, used, huge, allocated in self.pools:
+            check(0 <= used <= capacity and 0 <= allocated <= huge, "invalid pool usage")
+
+
+class Sysfs:
+    name = "sysfs"
+
+    def __init__(self, root):
+        self.root = root
+        self.cores = len(self.counters())
+        self.tracker = ProgressTracker(self.cores)
+        self.has_progress = (root / "progress").is_file()
+
+    def rows(self, name):
+        return [tuple(map(int, row.split())) for row in
+                (self.root / name).read_bytes().splitlines()]
+
+    def status(self, include_owners):
+        rows = self.rows("status")
+        check(rows and len(rows[0]) == 6, "invalid tfsmi/status header")
+        version, cores, clients, *totals = rows[0]
+        check(version == 1 and cores == self.cores, "tfsmi/status version or topology changed")
+        pairs = rows[1:1 + cores]
+        check(all(len(row) == 2 for row in pairs), "invalid tfsmi/status core")
+        return Status(clients, tuple(totals), [r[0] for r in pairs],
+                      [r[1] for r in pairs], rows[1 + cores:])
+
+    def pending(self):
+        return int((self.root / "pending").read_bytes())
+
+    def progress(self):
+        if not self.has_progress:
+            return None
+        rows = self.rows("progress")
+        check(len(rows) == self.cores and all(
+            len(r) == 7 and min(r) >= 0 and r[0] <= 0xffff and r[5] in (0, 1)
+            for r in rows), "invalid tfsmi/progress")
+        return rows
+
+    def counters(self):
+        return self.rows("axi")
+
+
+class Device:
+    """Compatibility reader for existing 64-bit Linux tfacc2 drivers."""
+
+    name = "device"
+
+    def __init__(self, stack, path):
+        check(sys.platform == "linux" and struct.calcsize("P") == 8,
+              "the device reader requires 64-bit Linux with tfacc2")
+        self.fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        stack.callback(os.close, self.fd)
+        self.pid = threading.get_native_id()  # push_pid records the opening thread
+        self.cores = len(self.usage()[3:])
+        self.tracker = ProgressTracker(self.cores)
+
+        def registers(index):
+            page = stack.enter_context(mmap.mmap(
+                self.fd, mmap.PAGESIZE, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ,
+                offset=index * mmap.PAGESIZE))
+            return stack.enter_context(memoryview(page).cast("I"))
+
+        self.queues = [registers(10002 + i if i else 0) for i in range(self.cores)]
+        self.caches = [registers(10100 + i) for i in range(self.cores)]
+
+    def records(self, number, layout, count):
+        # tfacc2.h legacy _IOR('x', nr, T*) encodes pointer size, not
+        # payload size. The driver writes the entire array without a length.
+        data = bytearray(struct.calcsize(layout) * count)
+        fcntl.ioctl(self.fd, 0x80087800 | number, data)
+        return struct.iter_unpack(layout, data)
+
+    def usage(self):
+        values, = self.records(8, "=35i", 1)
+        n = values.index(-1) if -1 in values else len(values)
+        check(n - 3 in (8, 16, 32) and all(x == -1 for x in values[n:]),
+              "invalid tfacc2 core list")
+        return values[:n]
+
+    def pools(self):
+        pools = [[0, 0, 0, 0] for _ in range(self.cores // PER_CHIP)]
+        # ReserveDDRBlock is 40 bytes with LP64 padding. Unwritten rows
+        # remain zero. Neither physical addresses nor block TGIDs are exported.
+        for _, used, capacity, chip, _, _ in self.records(7, "=qqqi?3xi4x", 1005):
+            check(0 <= chip < len(pools) and 0 <= used <= capacity, "invalid reserved block")
+            pools[chip][0] += capacity
+            pools[chip][1] += used
+        # tfacc_hugepage_uapi.h uses _IOWR with a 56-byte value. ENOENT
+        # terminates enumeration. A read error is not an empty memory pool.
+        for index in range(4096):
+            data = bytearray(struct.pack("=QQQQiiIIII", 0, 0, 0, 0, 0, 0, 0, index, 0, 1))
+            try:
+                fcntl.ioctl(self.fd, 0xc038780a, data)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    return pools
+                raise
+            _, _, size, used, _, chip, _, _, _, version = struct.unpack("=QQQQiiIIII", data)
+            check(version == 1 and 0 <= chip < len(pools) and used <= size, "invalid HugePage")
+            pools[chip][2] += size
+            pools[chip][3] += used
+        raise ValueError("too many HugePage regions")
+
+    def status(self, include_owners):
+        usage = self.usage()
+        clients = sum(1 for pid, in self.records(5, "=i", 65)
+                      if pid > 0 and pid != self.pid)
+        owners = [-1] * self.cores
+        # The bounded history is best effort. A long-held record can be evicted.
+        if include_owners:
+            for _, tgid, _, _, held, core in self.records(6, "=iiQQii", 500):
+                if held and 0 <= core < self.cores:
+                    owners[core] = tgid
+        return Status(clients, usage[:3], list(usage[3:]), owners, self.pools())
+
+    def progress(self):
+        # No lease generation, reset counter or fault latch on legacy MMIO.
+        return [(reg[0x13] & 0xffff, reg[0x12], reg[0x16], 0, None, None, 0)
+                for reg in self.queues]
+
+    def pending(self):
+        return pending_mask(self.progress())
+
+    def counters(self):
+        return [tuple(regs[offset // 4] for offset in AXI_OFFSETS) for regs in self.caches]
+
+
+@contextmanager
+def open_reader(source):
+    with ExitStack() as stack:
+        if source == "sysfs" or (source == "auto" and SYSFS.is_dir()):
+            reader = Sysfs(SYSFS)
+        else:
+            reader = Device(stack, DEVICE)
+        check(reader.cores in (8, 16, 32), "unsupported TFACC core count")
+        yield reader
+
+
+def counter_delta(before, after, elapsed):
+    check(len(before) == len(after) and all(len(row) == 4 for row in after),
+          "invalid AXI counter layout")
+    # Subtract each port separately before combining. Poll often enough that
+    # a half-range jump suggests reset or discontinuity. Rebaseline next window.
+    result = []
+    for old, new in zip(before, after):
+        delta = [(b - a) & 0xffffffff for a, b in zip(old, new)]
+        if elapsed > 1 or max(delta) >= 1 << 31 or (any(old) and not any(new)):
+            return None
+        result.append((delta[0] + delta[1], delta[2] + delta[3]))
+    return result
+
+
+def pending_mask(rows):
+    return sum(1 << i for i, row in enumerate(rows) if row[1] and row[0] != row[1])
+
+
+class ProgressTracker:
+    """Local, monotonic queue observations. Never drive a reset from these."""
+
+    def __init__(self, cores):
+        self.rows = None
+        self.last = None
+        self.since = [None] * cores
+
+    def observe(self, rows, now):
+        gap = self.last is None or not 0 <= now - self.last <= 0.5
+        for i, row in enumerate(rows):
+            head, tail, ack = row[:3]
+            if not tail or head == tail == ack:
+                self.since[i] = None
+            elif gap or self.since[i] is None or row[:5] != self.rows[i][:5]:
+                # Command consumption, new submission, result acknowledgement,
+                # lease handoff or a successful maintenance reset.
+                self.since[i] = now
+        self.rows, self.last = rows, now
+
+    def health(self, i, active, args):
+        if self.rows is None:
+            return dict(state="UNKNOWN", reason="no_progress_source", healthy=None,
+                        stall_seconds=None, reset_total=None, quarantined=None)
+        head, tail, ack, _, resets, fault, timeout_ms = self.rows[i]
+        age = self.last - self.since[i] if self.since[i] is not None else 0
+        state, reason, stalled = "IDLE", None, 0
+        if timeout_ms:
+            state, reason, stalled = "STALLED", "sdk_timeout", timeout_ms / 1000
+        elif fault:
+            state, reason = "QUARANTINED", "pair_fault"
+        elif self.since[i] is not None and age >= args.suspect_seconds:
+            # The result head is written by software. A delayed acknowledgement
+            # alone cannot distinguish an unscheduled client from a hung NPU.
+            reason = "queue_head" if head != tail else "result_ack"
+            state = "STALLED" if head != tail and age >= args.stall_seconds else "SUSPECT"
+            stalled = age
+        elif active or self.since[i] is not None:
+            state = "RUNNING"
+        return dict(state=state, reason=reason, healthy=state in ("RUNNING", "IDLE"),
+                    stall_seconds=stalled, reset_total=resets,
+                    quarantined=None if fault is None else bool(fault),
+                    queue_head=head, queue_tail=tail, result_head=ack)
+
+
+def accumulate(previous, samples, pending, totals, elapsed):
+    """Return a new snapshot. HTTP workers can still be reading the old one."""
+    history = previous or {}
+    n = len(pending)
+    old = history.get("axi_counts", [[0, 0] for _ in range(n)])
+    counts = old if totals is None else [
+        [r + dr, w + dw] for (r, w), (dr, dw) in zip(old, totals)]
+    return dict(queue_samples=history.get("queue_samples", 0) + samples,
+                pending_samples=[a + b for a, b in
+                                 zip(history.get("pending_samples", [0] * n), pending)],
+                axi_counts=counts,
+                axi_seconds=history.get("axi_seconds", 0) + (elapsed if totals is not None else 0),
+                axi_invalid_windows=history.get("axi_invalid_windows", 0) + int(totals is None))
+
+
+def collect(reader, args, previous=None):
+    n = reader.cores
+    tracker = reader.tracker
+    pending = [0] * n
+    samples = 0
+    totals = [[0, 0] for _ in range(n)]
+    before = reader.counters()
+    check(len(before) == n and all(len(row) == 4 for row in before), "invalid AXI baseline")
+    start = last_read = time.monotonic()
+    end = start + args.interval
+    while True:
+        rows = reader.progress()
+        if rows is None:
+            mask = reader.pending()
+        else:
+            tracker.observe(rows, time.monotonic())
+            mask = pending_mask(rows)
+        check(0 <= mask < 1 << n, "invalid pending queue mask")
+        for i in range(n):
+            pending[i] += (mask >> i) & 1
+        samples += 1
+        # Jitter avoids sampling only one phase of a periodic inference task.
+        delay = args.poll_ms * random.uniform(0.9, 1.1) / 1000
+        time.sleep(max(0, min(delay, end - time.monotonic())))
+        now = time.monotonic()
+        if now >= end or now - last_read >= 0.25:
+            after = reader.counters()
+            now = time.monotonic()
+            delta = counter_delta(before, after, now - last_read)
+            if delta is None:
+                totals = None
+            elif totals is not None:
+                for row, (read, write) in zip(totals, delta):
+                    row[0] += read
+                    row[1] += write
+            last_read, before = now, after
+        if now >= end:
+            break
+
+    elapsed = now - start
+    timestamp = time.time()
+    local_table = args.listen is None and args.format == "table"
+    status = reader.status(local_table)
+    status.validate(n)
+    data = snapshot(status, reader.name, timestamp, elapsed, samples, pending, totals,
+                    args.bytes_per_count, args.peak_gbps)
+    if args.listen:
+        data["cumulative"] = accumulate(previous, samples, pending, totals, elapsed)
+    data["healthy"] = True if tracker.rows is not None else None
+    for chip in data["chips"]:
+        for core in chip["cores"]:
+            i = core["id"]
+            core["type"] = "Full" if i % PER_CHIP < 4 else "Lite"
+            core["health"] = tracker.health(i, pending[i], args)
+            if core["health"]["healthy"] is False:
+                data["healthy"] = False
+            if local_table and status.owners[i] > 0:
+                core["owner_tgid"] = status.owners[i]
+    return data
+
+
+def snapshot(status, source, timestamp, elapsed, samples, pending, totals, scale, peak):
+    n = len(pending)
+
+    def traffic(first, count):
+        if totals is None:
+            return None
+        read, write = [sum(col) / elapsed for col in zip(*totals[first:first + count])]
+        return dict(read_counts_per_second=read, write_counts_per_second=write,
+                    estimated_read_bytes_per_second=read * scale,
+                    estimated_write_bytes_per_second=write * scale)
+
+    chips = []
+    for chip_id, (capacity, used, huge, allocated) in enumerate(status.pools):
+        first = chip_id * PER_CHIP
+        cores = [dict(id=i, queue_pending_ratio=pending[i] / samples,
+                      lock_ratio_15s=status.locked[i] / 1000, axi=traffic(i, 1))
+                 for i in range(first, first + PER_CHIP)]
+        axi = traffic(first, PER_CHIP)
+        if axi is not None and peak is not None:
+            axi["estimated_bandwidth_ratio"] = (axi["estimated_read_bytes_per_second"] +
+                                                axi["estimated_write_bytes_per_second"]) / (peak * 1e9)
+        chips.append(dict(id=chip_id, cores=cores, axi=axi,
+                          queue_pending_ratio=sum(c["queue_pending_ratio"] for c in cores) / PER_CHIP,
+                          reserved=dict(capacity_bytes=capacity, allocated_bytes=used),
+                          hugepage=dict(capacity_bytes=huge, allocated_bytes=allocated)))
+    return dict(up=True, source=source, timestamp_seconds=timestamp, interval_seconds=elapsed,
+                samples=samples, clients=status.clients, core_count=n, chips=chips,
+                queue_pending_ratio=sum(pending) / (samples * n),
+                lock_ratio={w: v / (1000 * n) for w, v in zip(WINDOWS, status.totals)},
+                axi_valid=totals is not None, bytes_per_count=scale, peak_gbps_per_chip=peak)
+
+
+def health_summary(data):
+    return dict(up=True, healthy=data["healthy"], timestamp_seconds=data["timestamp_seconds"],
+                source=data["source"], cores=[dict(id=c["id"], type=c["type"], **c["health"])
+                                             for chip in data["chips"] for c in chip["cores"]])
+
+
+def table(data, health_only=False):
+    def percent(value):
+        return f"{value:.1%}"
+
+    def bandwidth(axi):
+        if axi is None:
+            return f"{'N/A':>11} {'N/A':>11}"
+        return " ".join(f"{axi['estimated_' + d + '_bytes_per_second'] / 1e9:11.3f}"
+                        for d in ("read", "write"))
+
+    stamp = time.strftime("%F %T", time.localtime(data["timestamp_seconds"]))
+    if health_only:
+        lines = [f"TFSMI  {stamp}  {data['source']}  {data['interval_seconds']:.3f}s",
+                 " Core  Type     TGID    Head    Tail  Result  State          Stall(s)  Resets  Reason"]
+        for chip in data["chips"]:
+            for c in chip["cores"]:
+                h = c["health"]
+                duration = "-" if h["stall_seconds"] is None else f"{h['stall_seconds']:.2f}"
+                resets = "-" if h["reset_total"] is None else h["reset_total"]
+                lines.append(f"{c['id']:5}  {c['type']:4} {c.get('owner_tgid', '-'):>8}"
+                             f" {h.get('queue_head', '-'):>7} {h.get('queue_tail', '-'):>7}"
+                             f" {h.get('result_head', '-'):>7}  {h['state']:12} {duration:>10}"
+                             f" {resets:>7}  {h['reason'] or '-'}")
+        return "\n".join(lines)
+    lines = [f"TFSMI  {stamp}  {data['source']}  {data['interval_seconds']:.3f}s"
+             f"  samples={data['samples']}  clients={data['clients']}",
+             f"Queue pending {percent(data['queue_pending_ratio'])}   Driver lock   " +
+             "   ".join(f"{w} {percent(v)}" for w, v in data["lock_ratio"].items()),
+             f"AXI estimates in GB/s at {data['bytes_per_count']} B/count"]
+    for chip in data["chips"]:
+        pools = []
+        for key in ("reserved", "hugepage"):
+            p = chip[key]
+            pools.append(f"{key} {p['allocated_bytes']/2**20:.1f}/{p['capacity_bytes']/2**20:.1f} MiB")
+        lines += ["", f"Chip {chip['id']}   " + "   ".join(pools),
+                  " Core     TGID    Lock15s   Pending       Read~      Write~  State          Stall(s)"]
+        for c in chip["cores"]:
+            owner = c.get("owner_tgid") or "-"
+            health = c.get("health", {})
+            stall = health.get("stall_seconds")
+            duration = f"{stall:.2f}" if stall else "-"
+            lines.append(f"{c['id']:5} {owner:>8} {c['lock_ratio_15s']:10.1%}"
+                         f" {c['queue_pending_ratio']:9.1%} {bandwidth(c['axi'])}"
+                         f"  {health.get('state', 'UNKNOWN'):12} {duration:>10}")
+        ratio = (chip["axi"] or {}).get("estimated_bandwidth_ratio")
+        suffix = f"   ~{ratio:.1%} of {data['peak_gbps_per_chip']:g} GB/s" if ratio is not None else ""
+        lines.append(f" Chip{'':19} {chip['queue_pending_ratio']:9.1%} {bandwidth(chip['axi'])}{suffix}")
+    if not data["axi_valid"]:
+        lines.append("AXI counters discontinuous, bandwidth unavailable for this window")
+    return "\n".join(lines)
+
+
+def prometheus(data):
+    families = {}
+
+    def metric(name, help_text, value, **labels):
+        name = "tfsmi_" + name
+        kind = "counter" if name.endswith("_total") else "gauge"
+        # Only fixed tokens and integer hardware IDs are used as labels.
+        tags = ",".join(f'{k}="{v}"' for k, v in labels.items())
+        series = name + ("{" + tags + "}" if tags else "")
+        lines = families.setdefault(name, [f"# HELP {name} {help_text}", f"# TYPE {name} {kind}"])
+        lines.append(f"{series} {value}")
+
+    def traffic(axi, **labels):
+        if axi is None:
+            return
+        for direction in ("read", "write"):
+            metric("axi_counts_per_second", "Cache M0+M1 raw counter rate.",
+                  axi[direction + "_counts_per_second"], **labels, direction=direction)
+            metric("axi_estimated_bytes_per_second", "Estimated AXI traffic at configured bytes per count.",
+                  axi["estimated_" + direction + "_bytes_per_second"], **labels, direction=direction)
+
+    metric("up", "A fresh driver sample is available.", int(data["up"]))
+    if data["up"]:
+        metric("sample_timestamp_seconds", "Unix time of latest measurement.", data["timestamp_seconds"])
+        metric("sample_interval_seconds", "Monotonic measurement duration.", data["interval_seconds"])
+        metric("queue_samples", "Polls in the latest window.", data["samples"])
+        metric("clients", "Open driver PID slots excluding this collector.", data["clients"])
+        metric("cores", "Detected TFACC cores.", data["core_count"])
+        metric("axi_valid", "Counter continuity check passed.", int(data["axi_valid"]))
+        metric("axi_bytes_per_count", "Configured AXI scaling assumption.", data["bytes_per_count"])
+        history = data.get("cumulative")
+        if history:
+            metric("queue_samples_total", "Queue polls since collection started.", history["queue_samples"])
+            metric("axi_seconds_total", "Duration of valid AXI windows.", history["axi_seconds"])
+            metric("axi_invalid_windows_total", "Skipped AXI windows.", history["axi_invalid_windows"])
+        for window, ratio in data["lock_ratio"].items():
+            metric("lock_ratio", "Mean core lock occupancy.", ratio, window=window)
+        for chip in data["chips"]:
+            cid = chip["id"]
+            if chip["axi"] and "estimated_bandwidth_ratio" in chip["axi"]:
+                metric("axi_estimated_bandwidth_ratio", "Estimated total AXI rate over chip reference.",
+                      chip["axi"]["estimated_bandwidth_ratio"], chip=cid)
+            for pool in ("reserved", "hugepage"):
+                for key in ("capacity_bytes", "allocated_bytes"):
+                    metric("memory_" + key, "Driver pool " + key.replace("_", " ") + ".",
+                          chip[pool][key], chip=cid, pool=pool)
+            for core in chip["cores"]:
+                labels = {"chip": cid, "core": core["id"]}
+                metric("core_queue_pending_ratio", "Fraction of queue 0 samples with outstanding commands.",
+                      core["queue_pending_ratio"], **labels)
+                metric("core_lock_ratio", "Driver lock occupancy over 15s.",
+                      core["lock_ratio_15s"], **labels)
+                h = core.get("health", {})
+                metric("core_health_known", "Queue progress telemetry is available.",
+                       int(h.get("healthy") is not None), **labels)
+                if h.get("healthy") is not None:
+                    metric("core_healthy", "No observed stall, suspicion or quarantine.",
+                           int(h["healthy"]), **labels)
+                    metric("core_stalled", "Queue progress timeout or latched SDK timeout.",
+                           int(h["state"] == "STALLED"), **labels)
+                    metric("core_suspect", "Queue progress or result acknowledgement overdue.",
+                           int(h["state"] == "SUSPECT"), **labels)
+                    metric("core_stall_seconds", "Observed no-progress duration or latched timeout age.",
+                           h["stall_seconds"], **labels)
+                if h.get("reset_total") is not None:
+                    metric("core_reset_total", "Successful maintenance resets since module load.",
+                           h["reset_total"], **labels)
+                    metric("core_quarantined", "Pair quarantined by tfacc2.",
+                           int(h["quarantined"]), **labels)
+                # Export only controller series, so sum() never double counts.
+                traffic(core["axi"], **labels)
+                if history:
+                    i = core["id"]
+                    metric("core_queue_pending_samples_total", "Polls with commands pending.",
+                           history["pending_samples"][i], **labels)
+                    for direction, count in zip(("read", "write"), history["axi_counts"][i]):
+                        metric("axi_counts_total", "AXI counts in valid windows.", count,
+                               **labels, direction=direction)
+    return "".join(line + "\n" for lines in families.values() for line in lines)
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 3
+
+    def do_GET(self):
+        recorded, data = self.server.latest
+        if time.monotonic() - recorded > self.server.max_age:
+            data = {"up": False, "error": "stale sample"}
+        status = 200 if data["up"] else 503
+        path = self.path.partition("?")[0]
+        if path == "/metrics":
+            # Keep the scrape successful even if the device is down.
+            status, content, body = 200, "text/plain; version=0.0.4", prometheus(data)
+        elif path == "/v1/status":
+            content, body = "application/json", json.dumps(data, allow_nan=False) + "\n"
+        elif path == "/v1/health":
+            status = 200 if data.get("healthy") else 503
+            summary = health_summary(data) if data["up"] else data
+            content, body = "application/json", json.dumps(summary, allow_nan=False) + "\n"
+        elif path == "/healthz":
+            content, body = "text/plain", "ok\n" if data["up"] else "unavailable\n"
+        else:
+            self.send_error(404)
+            return
+        payload = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        pass
+
+
+def serve(args):
+    with ThreadingHTTPServer(args.listen, Handler) as server:
+        server.max_age = max(3, 3 * args.interval)
+        server.latest = time.monotonic(), {"up": False, "error": "warming up"}
+        print(f"tfsmi listening on http://{server.server_address[0]}:{server.server_port}/metrics",
+              file=sys.stderr, flush=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            while True:
+                try:
+                    with open_reader(args.source) as reader:
+                        print(f"tfsmi source={reader.name}", file=sys.stderr)
+                        previous = None
+                        while True:
+                            data = collect(reader, args, previous)
+                            previous = data["cumulative"]
+                            server.latest = time.monotonic(), data
+                except (OSError, ValueError) as exc:
+                    server.latest = time.monotonic(), {"up": False, "error": "collection failed"}
+                    print(f"tfsmi: {exc}", file=sys.stderr)
+                    time.sleep(2)
+        finally:
+            server.shutdown()
+
+
+def maintain(args, root):
+    # No /dev open (including dry runs), legacy ioctl or userspace MMIO write.
+    attr = "self_test" if args.self_test else "reset"
+    path = root / attr
+    check(path.is_file() and (root / "progress").is_file(),
+          f"offline {attr} requires a tfacc2 driver with tfsmi/{attr} and progress")
+    # Only the software status header is needed. Do not poll a possibly
+    # faulted cache controller just to find the node's physical topology.
+    with (root / "status").open("rb") as f:
+        version, count, clients, *_ = map(int, f.readline().split())
+    check(version == 1 and count in (8, 16, 32), "invalid tfsmi/status topology")
+    check(args.core is None or 0 <= args.core < count, "core outside node topology")
+    if args.core is None:
+        cores = list(range(count))
+        target = "all"
+    else:
+        first = args.core & ~1
+        cores = [first, first + 1]
+        target = str(args.core)
+    scope = f"{attr} cores {','.join(map(str, cores))}"
+    if not args.dry_run:
+        payload = (target + "\n").encode("ascii")
+        try:
+            # One sysfs store. Never retry a partially completed reset-all.
+            fd = os.open(path, os.O_WRONLY | os.O_CLOEXEC)
+            try:
+                check(os.write(fd, payload) == len(payload), f"{scope}: short sysfs write")
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            if exc.errno == errno.EBUSY:
+                raise ValueError(f"{scope}: device busy, drain all clients first") from exc
+            if exc.errno in (errno.EPERM, errno.EACCES):
+                raise ValueError(f"{scope}: host administrator privileges required") from exc
+            raise ValueError(f"{scope}: {exc.strerror}, check kernel log and tfsmi --health") from exc
+    if args.format == "json":
+        print(json.dumps(dict(operation=attr, cores=cores, dry_run=args.dry_run,
+                              clients=clients, self_test=None if args.dry_run else "passed")))
+    elif args.dry_run:
+        print(f"Dry run: {scope}, clients={clients}, no writes")
+    else:
+        print(f"{scope}: passed offline queue and cache self-test")
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--source", choices=("auto", "sysfs", "device"), default="auto",
+                        help="prefer passive sysfs, fall back to /dev/thinkforce0 on stock tfacc2")
+    parser.add_argument("-i", "--interval", type=float, help="sample window in seconds (default 1, longer for one-shot --health)")
+    parser.add_argument("--poll-ms", type=float, default=5, help="average queue poll period (default 5 ms)")
+    parser.add_argument("--bytes-per-count", type=int, default=128, help="AXI estimate, default 128 B/count")
+    parser.add_argument("--peak-gbps", type=float, help="per-chip reference for estimated share, decimal GB/s")
+    parser.add_argument("--suspect-seconds", type=float, default=2, help="no-progress warning threshold")
+    parser.add_argument("--stall-seconds", type=float, default=5, help="queue head timeout threshold")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--health", action="store_true", help="show per-core queue progress and health")
+    action.add_argument("--reset", action="store_true", help="offline soft reset and test of the selected pair")
+    action.add_argument("--reset-all", action="store_true", help="offline soft reset and test of all pairs")
+    action.add_argument("--self-test", action="store_true", help="offline queue and cache test (default all)")
+    parser.add_argument("--core", type=int, help="global core ID for --reset or --self-test (both siblings)")
+    parser.add_argument("-c", type=int, metavar="N", help="window count, or core ID with --reset/--self-test")
+    parser.add_argument("--dry-run", action="store_true", help="preview maintenance scope without writes")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--format", choices=("table", "json", "prometheus"), default="table")
+    output.add_argument("--json", dest="format", action="store_const", const="json")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("-l", "--loop", action="store_true", help="repeat until interrupted")
+    mode.add_argument("--count", type=int, help="number of windows")
+    mode.add_argument("--listen", nargs="?", const="127.0.0.1:9835", metavar="HOST:PORT",
+                      help="serve /metrics, /v1/status, /v1/health and /healthz (default 127.0.0.1:9835)")
+    args = parser.parse_args(argv)
+    args.maintenance = args.reset or args.reset_all or args.self_test
+    if args.maintenance:
+        if (args.loop or args.listen is not None or args.count is not None or args.source == "device"
+                or args.format == "prometheus" or args.interval is not None):
+            parser.error("maintenance requires a single local sysfs action")
+        if args.c is not None:
+            if args.core is not None:
+                parser.error("select a core only once")
+            args.core = args.c
+        if args.reset and args.core is None:
+            parser.error("--reset requires --core N or -c N")
+        if args.core is not None and (args.reset_all or not 0 <= args.core < 32):
+            parser.error("invalid maintenance core selection")
+        return args
+    if args.core is not None or args.dry_run:
+        parser.error("--core and --dry-run require offline maintenance")
+    if args.c is not None:
+        if args.loop or args.listen or args.count is not None:
+            parser.error("-c count conflicts with --loop, --listen or --count")
+        args.count = args.c
+    if args.count is None:
+        args.count = 1
+    if not 0.1 <= args.suspect_seconds < args.stall_seconds <= 299:
+        parser.error("require 0.1 <= suspect-seconds < stall-seconds <= 299")
+    if args.interval is None:
+        args.interval = args.stall_seconds + .25 if args.health and not args.loop and args.count == 1 else 1
+    if not (0.1 <= args.interval <= 300 and 1 <= args.poll_ms <= 100 and args.count > 0):
+        parser.error("use interval 0.1..300 s, poll-ms 1..100, and positive count")
+    if not 1 <= args.bytes_per_count <= 65536 or (args.peak_gbps is not None and
+                                                 not 1e-6 <= args.peak_gbps <= 1e9):
+        parser.error("invalid bytes per count or per-chip GB/s")
+    if args.listen is not None:
+        host, _, port = args.listen.rpartition(":")
+        if not host or not port.isdecimal() or len(port) > 5 or not 1 <= int(port) <= 65535:
+            parser.error("expected --listen HOST:PORT")
+        if args.format != "table" or args.health:
+            parser.error("--listen serves all endpoints, omit --health/--format/--json")
+        args.listen = (host, int(port))
+    return args
+
+
+def main():
+    args = parse_args()
+    if args.maintenance:
+        return maintain(args, SYSFS)
+    if args.listen:
+        return serve(args)
+    with open_reader(args.source) as reader:
+        remaining = args.count
+        while args.loop or remaining:
+            data = collect(reader, args)
+            if args.format == "json":
+                print(json.dumps(health_summary(data) if args.health else data, allow_nan=False), flush=True)
+            elif args.format == "prometheus":
+                print(prometheus(data), end="", flush=True)
+            else:
+                if args.loop and sys.stdout.isatty():
+                    print("\033[H\033[2J", end="")
+                print(table(data, args.health), flush=True)
+            remaining -= 1
+        if args.health and not data["healthy"]:
+            return 3
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        pass
+    except (OSError, ValueError) as error:
+        sys.exit(f"tfsmi: {error}")

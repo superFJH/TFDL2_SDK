@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""ThinkForce 7140 board inventory and hardware diagnostics. Python 3.8+."""
+
+import argparse
+import fcntl
+import json
+import mmap
+import os
+import platform
+import re
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+DMI_ID = Path("/sys/class/dmi/id")
+DMI_TABLE = Path("/sys/firmware/dmi/tables/DMI")
+# tfacc2.h: BL/BR (full), L/R (lite). Byte offsets throughout this tool.
+TFACC_CLOCKS = (0xfe110000, 0xed400000, 0xb1500000, 0xb1100000)
+DDR_CONTROLLERS = (0xf8000000, 0xf8800000, 0xe8000000, 0xe8800000)
+SENSORS = (0xfe1b0000, 0xed0b0000, 0xb1490000, 0xb10b0000)
+
+
+def parse_dmi(data):
+    """Read SMBIOS processor (4) and populated memory device (17) records."""
+    processors, dimms = [], []
+    pos = 0
+    while pos < len(data):
+        if pos + 4 > len(data):
+            raise ValueError("truncated DMI header")
+        kind, length = data[pos:pos + 2]
+        end = data.find(b"\0\0", pos + length)
+        if length < 4 or end < 0:
+            raise ValueError("invalid DMI record")
+        record = data[pos:pos + length]
+        strings = data[pos + length:end].split(b"\0")
+        pos = end + 2
+        if kind == 127:
+            break
+
+        def field(offset, size=2):
+            if offset + size <= length:
+                return int.from_bytes(record[offset:offset + size], "little")
+            return None
+
+        def label(offset):
+            index = field(offset, 1)
+            if index and index <= len(strings):
+                return " ".join(strings[index - 1].decode("ascii", "replace").split())
+            return None
+
+        if kind == 4 and length >= 0x19 and record[0x18] & 0x40:
+            processors.append(dict(model=label(0x10), socket=label(4),
+                                   configured_mhz=field(0x16) or None))
+        if kind != 17 or length < 0x15:
+            continue
+        size = field(0x0c)
+        if not size:
+            continue
+        if size == 0xffff:
+            capacity = None
+        elif size == 0x7fff:
+            extended = field(0x1c, 4)
+            capacity = (extended & 0x7fffffff) << 20 if extended else None
+        else:
+            capacity = (size & 0x7fff) << (10 if size & 0x8000 else 20)
+        speed = field(0x20)
+        if speed == 0xffff:
+            speed = field(0x58, 4)
+        width = field(0x0a)
+        dimms.append(dict(slot=label(0x10), bank=label(0x11), capacity_bytes=capacity,
+                          data_width_bits=width if width not in (0, 0xffff) else None,
+                          configured_mt_s=speed or None))
+    return processors, dimms
+
+
+def firmware():
+    def text(name):
+        try:
+            return (DMI_ID / name).read_text(errors="replace").strip()
+        except OSError:
+            return None
+
+    info = dict(vendor=text("board_vendor") or text("sys_vendor"), board=text("board_name"),
+                bios_version=text("bios_version"), bios_date=text("bios_date"),
+                cpus=os.sysconf("SC_NPROCESSORS_ONLN"), processors=[], dimms=[],
+                sockets=None, chips=[], media=[], sensors=[], warnings=[])
+    try:
+        info["processors"], info["dimms"] = parse_dmi(DMI_TABLE.read_bytes())
+        info["sockets"] = len(info["processors"]) or None
+    except (ValueError, OSError) as exc:
+        info["warnings"].append(f"SMBIOS: {exc}")
+    return info
+
+
+def is_7140(info):
+    vendor = re.sub("[^a-z0-9]", "", (info["vendor"] or "").lower())
+    names = [info["board"]] + [p["model"] for p in info["processors"]]
+    return (platform.machine() == "aarch64" and sys.byteorder == "little"
+            and vendor.startswith("thinkforce")
+            and any(re.search(r"\b(?:TF)?7140\b", name or "", re.I) for name in names))
+
+
+@contextmanager
+def register_page(fd, address, *, sensor=False):
+    """Map only the page containing a known register. No user-supplied addresses."""
+    offset = address % mmap.PAGESIZE
+    prot = mmap.PROT_READ
+    if sensor:
+        if address not in SENSORS:
+            raise ValueError("not a 7140 sensor")
+        prot |= mmap.PROT_WRITE
+    with mmap.mmap(fd, mmap.PAGESIZE, flags=mmap.MAP_SHARED, prot=prot,
+                   offset=address - offset) as page:
+        with memoryview(page)[offset:].cast("I") as words:
+            yield words
+
+
+def topology(read):
+    # Same socket/die bits and address stride as tfacc2.c readSocketInfo().
+    if read(0xfe170030) & 0x40:
+        return 2, 4, 0x4000000000
+    if read(0xfe1a046c) & 1:
+        return 1, 2, 0x8000000000
+    return 1, 1, 0
+
+
+def chip_info(read, index, stride):
+    # Clock fields describe configured PLL rates, not sampled execution speed.
+    # The reference is 25 MHz. CPU/DSU use /2, TFACC pairs use /4.
+    def reg(address):
+        return read(index * stride + address)
+
+    pairs, ecc = [], []
+    for pair, base in enumerate(TFACC_CLOCKS):
+        mask = 0x2 if pair < 2 else 0x140000
+        enabled = bool(reg(base + 0x218) & mask)
+        first = index * 8 + pair * 2
+        mhz = (reg(base + 0x88) & 0xfff) * 25 / 4 if enabled else None
+        pairs.append(dict(cores=[first, first + 1], enabled=enabled, mhz=mhz))
+
+    for channel, base in enumerate(DDR_CONTROLLERS):
+        enable = (reg(base + 0x52c) >> 24) & 3
+        status = reg(base + 0x78c) & 0xf0f
+        item = dict(channel=channel, enable=enable, status=status)
+        if status:
+            # Report syndromes only. Never read payloads or acknowledge errors.
+            item["corrected_syndrome"] = (reg(base + 0x550) >> 16) & 0xff
+            item["uncorrected_syndrome"] = (reg(base + 0x540) >> 16) & 0xff
+        ecc.append(item)
+
+    ddr = reg(0xf8200048)
+    divider = (ddr >> 9) & 7
+    cmn = reg(0xb1300088) & 0xfff
+    return dict(id=index, cpu_mhz=((reg(0xfe180048) >> 12) & 0xfff) * 12.5,
+                dsu_mhz=((reg(0xfe180040) >> 12) & 0xfff) * 12.5,
+                cmn_mhz=cmn * 25 / 3,
+                ddr_mt_s=((ddr >> 12) & 0xfff) * 50 // divider if divider else None,
+                tfacc=pairs, ecc=ecc)
+
+
+def media_info(read):
+    # Primary die. Do not touch a media block while its clock is gated.
+    left, right = read(0xb1400218), read(0xb10a0218)
+    media = []
+    for name, gate, bit, pll in (("Dec0", left, 9, 0xb1480088),
+                                 ("Dec1", left, 10, 0xb1484088),
+                                 ("Dec2", right, 29, 0xb10f0088),
+                                 ("VEnc", right, 31, 0xb10f409c)):
+        enabled = bool(gate & (1 << bit))
+        mhz = None
+        if enabled:
+            value = read(pll)
+            mhz = ((value >> 12) & 0xfff) * 6.25 if name == "VEnc" else (value & 0xfff) * 12.5
+        media.append(dict(name=name, enabled=enabled, mhz=mhz))
+    return media
+
+
+def convert(words, mode):
+    """One 10-bit ADC conversion. Leave active or unconsumed samples alone."""
+    start = 1 << 31
+    control, period = words[0], words[2]
+    if control & start or words[1] & start:
+        raise BlockingIOError("sensor busy")
+    try:
+        words[1] = 0
+        words[2] = 200
+        words[0] = start | mode
+        deadline = time.monotonic() + 0.2
+        while time.monotonic() < deadline:
+            time.sleep(0.0015)
+            value = words[1]
+            if value & start:
+                return value & 0x3ff
+        raise TimeoutError("sensor timeout")
+    finally:
+        words[0] = mode
+        words[1] = 0
+        words[2] = period
+        words[0] = control
+
+
+def sample_sensors(info):
+    # Only the four primary-die ADCs need writable mappings.
+    with open("/run/tfsmbios.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC | os.O_CLOEXEC)
+        try:
+            for index, base in enumerate(SENSORS):
+                item = dict(id=index, volts=None, celsius=None)
+                try:
+                    with register_page(fd, base, sensor=True) as words:
+                        # 7140 ADC calibration, in 10^-8 volts and 10^-9 degrees C.
+                        v = convert(words, 0x83c0)
+                        item["volts"] = (45598000 + 71388 * v) / 1e8
+                        t = convert(words, 0x03c0)
+                        item["celsius"] = ((289460000 - 18800 * t) * t - 65995000000) / 1e9
+                except OSError as exc:
+                    info["warnings"].append(f"sensor {index}: {exc}")
+                info["sensors"].append(item)
+        finally:
+            os.close(fd)
+
+
+def collect(args):
+    info = firmware()
+    if args.firmware_only:
+        return info
+    if not is_7140(info):
+        info["warnings"].append("TF7140 not identified, showing firmware only")
+        return info
+    try:
+        fd = os.open("/dev/mem", os.O_RDONLY | os.O_SYNC | os.O_CLOEXEC)
+        try:
+            def read(address):
+                with register_page(fd, address) as words:
+                    return words[0]
+
+            info["sockets"], chips, stride = topology(read)
+            for i in range(chips):
+                info["chips"].append(chip_info(read, i, stride))
+            info["media"] = media_info(read)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        info["warnings"].append(f"7140 registers: {exc}")
+        return info
+    if not args.read_only:
+        try:
+            sample_sensors(info)
+        except OSError as exc:
+            info["warnings"].append(f"sensors: {exc}")
+    return info
+
+
+def table(info):
+    def number(value, unit, digits=0):
+        return "N/A" if value is None else f"{value:.{digits}f} {unit}"
+
+    def clock(item):
+        return f"{item['mhz']:g} MHz" if item["enabled"] else "OFF"
+
+    sockets = info["sockets"]
+    lines = ["TFSMBIOS", f"Board: {info['vendor'] or '-'}  {info['board'] or '-'}",
+             f"BIOS: {info['bios_version'] or '-'}  {info['bios_date'] or '-'}",
+             f"{sockets or '?'} {'socket' if sockets == 1 else 'sockets'}  {info['cpus']} CPUs"]
+    for cpu in info["processors"]:
+        lines.append(f"  {cpu['socket'] or 'CPU'}  {cpu['model'] or '-'}  "
+                     f"{number(cpu['configured_mhz'], 'MHz')} (SMBIOS)")
+    for dimm in info["dimms"]:
+        size = dimm["capacity_bytes"]
+        lines.append(f"  {dimm['slot'] or 'DIMM'}  "
+                     f"{number(size / 2**30 if size else None, 'GiB', 1)}  "
+                     f"{number(dimm['configured_mt_s'], 'MT/s')}  "
+                     f"{number(dimm['data_width_bits'], 'bit')}  {dimm['bank'] or ''}")
+    for chip in info["chips"]:
+        lines += ["", f"CHIP {chip['id']}:",
+                  f"  CPU Freq: {chip['cpu_mhz']/1000:.2f} GHz",
+                  f"  DSU Freq: {chip['dsu_mhz']/1000:.2f} GHz",
+                  f"  CMN Freq: {chip['cmn_mhz']/1000:g} GHz",
+                  f"  DDR Freq: {number(chip['ddr_mt_s'], 'MT/s')}",
+                  "  TFACC Information:"]
+        for pair in chip["tfacc"]:
+            a, b = pair["cores"]
+            lines.append(f"    {a}/{b} Freq: {clock(pair)}")
+        lines.append("  DDR ECC Information:")
+        for ecc in chip["ecc"]:
+            line = (f"    DDR{ecc['channel']}  ECC_ENABLE: 0x{ecc['enable']:x}"
+                    f"  ECC_STATUS: 0x{ecc['status']:08x}")
+            if ecc["status"]:
+                line += (f"  ECC_C_SYND: 0x{ecc['corrected_syndrome']:02x}"
+                         f"  ECC_U_SYND: 0x{ecc['uncorrected_syndrome']:02x}")
+            lines.append(line)
+    if info["media"]:
+        lines += ["", "Media Information (chip 0):",
+                  "  " + "    ".join(f"{m['name']}: {clock(m)}" for m in info["media"])]
+    if info["sensors"]:
+        lines += ["", "Sensor Information (chip 0):"]
+        for sensor in info["sensors"]:
+            lines.append(f"  Sensor {sensor['id']}  Voltage: {number(sensor['volts'], 'V', 6)}"
+                         f"  Temperature: {number(sensor['celsius'], 'C', 2)}")
+    return "\n".join(lines)
+
+
+def prometheus(info):
+    """Textfile collector output with bounded labels, no hardware identifiers."""
+    families = {}
+
+    def gauge(name, value, **labels):
+        if value is None:
+            return
+        key = "tfsmbios_" + name
+        tags = ",".join(f'{k}="{v}"' for k, v in labels.items())
+        series = key + ("{" + tags + "}" if tags else "")
+        families.setdefault(key, [f"# TYPE {key} gauge"]).append(f"{series} {value}")
+
+    gauge("up", int(not info["warnings"]))
+    gauge("online_cpus", info["cpus"])
+    gauge("sockets", info["sockets"])
+    for slot, dimm in enumerate(info["dimms"]):
+        gauge("dimm_capacity_bytes", dimm["capacity_bytes"], slot=slot)
+    for chip in info["chips"]:
+        cid = chip["id"]
+        for name in ("cpu", "dsu", "cmn"):
+            gauge("clock_hertz", chip[name + "_mhz"] * 1e6, chip=cid, clock=name)
+        if chip["ddr_mt_s"] is not None:
+            gauge("ddr_transfers_per_second", chip["ddr_mt_s"] * 1e6, chip=cid)
+        for pair in chip["tfacc"]:
+            label = "/".join(map(str, pair["cores"]))
+            gauge("tfacc_enabled", int(pair["enabled"]), chip=cid, pair=label)
+            if pair["enabled"]:
+                gauge("tfacc_clock_hertz", pair["mhz"] * 1e6, chip=cid, pair=label)
+        for channel in chip["ecc"]:
+            gauge("ddr_ecc_status", channel["status"], chip=cid, channel=channel["channel"])
+    for sensor in info["sensors"]:
+        gauge("temperature_celsius", sensor["celsius"], chip=0, sensor=sensor["id"])
+        gauge("voltage_volts", sensor["volts"], chip=0, sensor=sensor["id"])
+    return "\n".join(line for lines in families.values() for line in lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--format", choices=("table", "json", "prometheus"), default="table")
+    output.add_argument("--json", dest="format", action="store_const", const="json")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--read-only", action="store_true",
+                      help="read clocks and ECC without triggering sensor conversions")
+    mode.add_argument("--firmware-only", action="store_true",
+                      help="use Linux SMBIOS files only, never open /dev/mem")
+    args = parser.parse_args()
+    if sys.platform != "linux":
+        parser.error("requires Linux")
+    info = collect(args)
+    if args.format == "json":
+        print(json.dumps(info, allow_nan=False))
+    else:
+        print(prometheus(info) if args.format == "prometheus" else table(info))
+        for warning in info["warnings"]:
+            print(f"tfsmbios: {warning}", file=sys.stderr)
+    return 1 if info["warnings"] else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except OSError as error:
+        sys.exit(f"tfsmbios: {error}")

@@ -1164,8 +1164,11 @@ static void updateUseRecord(int tfaccID, int lastHolding, unsigned long curMs) {
         // 如果最后处于锁定状态
         if ((curMs - record->lastTimeInQueue) / 1000 + 1 > MAX_RECORD_SECONDS) {
             // 上次记录已经过去很久了，调整到需要计入队列的最晚事件
-            int x = (curMs / 1000 * 1000 - MAX_RECORD_SECONDS * 1000 + 1000);
-            record->lastTimeInQueue = (x < 0) ? 0 : x;
+            /* A signed millisecond timestamp overflows after ~25 days.
+             * Keep the catch-up loop bounded even on long-lived hosts. */
+            unsigned long boundary = curMs / 1000 * 1000;
+            unsigned int history = (MAX_RECORD_SECONDS - 1) * 1000;
+            record->lastTimeInQueue = boundary > history ? boundary - history : 0;
             record->lastRecordTime = record->lastTimeInQueue;
             record->lastUseTime = 0;
         }
@@ -1227,6 +1230,7 @@ static void insertAppLockRecord(struct tf_device* dev, int tfaccID) {
 
     dev->holdTFACCPid[tfaccID] = current->pid;
     dev->holdTFACCTgid[tfaccID] = current->tgid;
+    dev->health[tfaccID].lease++;
 
     tfaccRecordOffsets[tfaccID] = curRecordOffset;
     curRecordOffset = (curRecordOffset + 1) % MAX_APP_LOCK_RECORDS;
@@ -1277,6 +1281,10 @@ static int tf_app_try_lock(struct tf_device* dev, int* p) {
         // DPRINTK("[ENTERING ZONE], pid: %d, tgid: %d, tfaccID: %d \n", current->pid, current->tgid, tfaccID);
         mutex_lock(&app_mutex);
         // DPRINTK("[ENTERED ZONE], pid: %d, tgid: %d, tfaccID: %d \n", current->pid, current->tgid, tfaccID);
+        if (dev->cache_pair[tfaccID / 2].faulted) {
+            mutex_unlock(&app_mutex);
+            return -EIO;
+        }
         if (dev->holdTFACCTgid[tfaccID] == current->tgid) {
             lock_pid = current->pid;
         } else if (dev->holdTFACCPid[tfaccID] == -1) {
@@ -1415,15 +1423,13 @@ static int tf_get_app_lock_records(struct tf_lock_record* p) {
 // p[1]: 60s之内的总使用率
 // p[2]: 300s之内的总使用率
 // p[3 ~ 34]: p[i]代表(i - 3)号tfacc在15s内的使用率，如果为-1代表这个tfacc不存在，否则为0~1000之间的数代表利用率 * 1000
-static int tf_get_app_usage(int *pp) {
+/* updateUseRecord also mutates the ring on a read. Serialize with both
+ * ownership transitions and other readers. Never copy to userspace here. */
+static void tf_collect_app_usage(int *p) {
     int i, j;
-    int p[MAX_TFACC_CNT + 5];
+    mutex_lock(&app_mutex);
     for (i = 0; i < MAX_TFACC_CNT + 3; i++) {
-        __put_user(-1, pp + i);
         p[i] = -1;
-    }
-    if (efuse) {
-        return -1;
     }
     p[0] = p[1] = p[2] = 0;
 
@@ -1451,20 +1457,25 @@ static int tf_get_app_usage(int *pp) {
         p[3 + i] /= (14000 + (record->lastRecordTime - record->lastTimeInQueue));
         p[0] += p[3 + i];
 
-        s1 *= 1000;
+        /* Include the current partial bucket in all three windows. */
+        s1 = (s1 + record->lastUseTime) * 1000;
         s1 /= (59000 + (record->lastRecordTime - record->lastTimeInQueue));
 
-        s2 *= 1000;
+        s2 = (s2 + record->lastUseTime) * 1000;
         s2 /= (299000 + (record->lastRecordTime - record->lastTimeInQueue));
 
         p[1] += s1;
         p[2] += s2;
     }
 
-    for (i = 0; i < MAX_TFACC_CNT + 3; i++) {
-        __put_user(p[i], pp + i);
-    }
-    return 0;
+    mutex_unlock(&app_mutex);
+}
+
+static int tf_get_app_usage(int __user *pp) {
+    int usage[MAX_TFACC_CNT + 3];
+
+    tf_collect_app_usage(usage);
+    return copy_to_user(pp, usage, sizeof(usage)) ? -EFAULT : 0;
 }
 
 /* pids using this driver, TODO use a struct to collect process info */
@@ -1729,6 +1740,9 @@ static void tf_reset_memory_owner(pid_t tgid, bool reset_all)
     }
 }
 
+#include "tfacc_health.h"
+#include "tfacc_monitor.h"
+
 static int tf_create_and_init_cdev(struct tf_device * dev, int device_id) {
     if (efuse) {
         return -1;
@@ -1747,8 +1761,9 @@ static int tf_create_and_init_cdev(struct tf_device * dev, int device_id) {
 
     dev->major = MAJOR(chrdev);
     DPRINTK("Major: %d, Minor:%d\n", dev->major, dev->minor);
-    dev->device = device_create(thinkforce_class, dev->dma_device, chrdev,
-                                NULL, "thinkforce" "%d", dev->minor);
+    dev->device = device_create_with_groups(thinkforce_class, dev->dma_device,
+                                           chrdev, dev, tf_monitor_groups,
+                                           "thinkforce%d", dev->minor);
     if (IS_ERR(dev->device)) {
         retval = PTR_ERR(dev->device);
         dev->device = NULL;
@@ -1762,7 +1777,6 @@ static int tf_create_and_init_cdev(struct tf_device * dev, int device_id) {
         DPRINTK("failed to add cdev %d\n", device_id);
         goto after_create;
     }
-    dev_set_drvdata(dev->device, dev);
 
 /*
     DPRINTK("dev->device->dma_mem: 0x%p\n", dev->device->dma_mem);
@@ -1831,10 +1845,6 @@ static void tf_remove_cdev(struct tf_device *dev) {
     DPRINTK("EXIT, succeed\n");
 }
 
-void tfacc_full_swrst(unsigned long long, unsigned long long);
-void tfacc_lite_swrst(unsigned long long);
-void tfacc_enable_one_cache(unsigned long long);
-
 static int tf_release(struct inode *inode, struct file *filp) {
     bool last_user;
 
@@ -1842,7 +1852,6 @@ static int tf_release(struct inode *inode, struct file *filp) {
         return -1;
     }
     struct tf_device *dev = container_of(inode->i_cdev, struct tf_device, cdev);
-    unsigned long long gap;
 
     DPRINTK("release ENTER\n");
     /* Serialize the last-close decision with open() and allocation. */
@@ -1863,41 +1872,14 @@ static int tf_release(struct inode *inode, struct file *filp) {
     } else {
         tf_remove_tgid_buf(dev, current->tgid);
     }
-    mutex_unlock(&tf_memory_mutex);
 
-    // 进程退出的时候，把整个线程组的锁都释放掉
-    // if (current->pid == current->tgid) {
+    /* Keep open and offline maintenance excluded through last-close MMIO.
+     * The cache ACK poll may sleep, so do not hold dev->lock here. */
     tf_app_release_tgid_lock(dev);
     pop_tgid();
-    // } else {
-    // tf_app_try_unlock(dev, NULL);
-    // pop_pid();
-    // }
-
-    spin_lock(&dev->lock);
-    if (last_user && dev->isBusy == 0) {
-        int c;
-        for (c = chips-1; c>=0; c--) {
-            gap = chipGap * c;
-            //tfacc_full_swrst(gap + TFACC0_BASE, gap + TFACC1_BASE);
-            //tfacc_full_swrst(gap + TFACC2_BASE, gap + TFACC3_BASE);
-            tfacc_lite_swrst(gap + TFACCLITE0_BASE);
-            tfacc_lite_swrst(gap + TFACCLITE1_BASE);
-            tfacc_lite_swrst(gap + TFACCLITE2_BASE);
-            tfacc_lite_swrst(gap + TFACCLITE3_BASE);
-
-            tfacc_enable_one_cache(TFACC0_CACHE_BASE);
-            tfacc_enable_one_cache(TFACC1_CACHE_BASE);
-            tfacc_enable_one_cache(TFACC2_CACHE_BASE);
-            tfacc_enable_one_cache(TFACC3_CACHE_BASE);
-            tfacc_enable_one_cache(TFACCLITE0_CACHE_BASE);
-            tfacc_enable_one_cache(TFACCLITE1_CACHE_BASE);
-            tfacc_enable_one_cache(TFACCLITE2_CACHE_BASE);
-            tfacc_enable_one_cache(TFACCLITE3_CACHE_BASE);
-
-        }
-    }
-    spin_unlock(&dev->lock);
+    if (last_user)
+        tf_last_close(dev);
+    mutex_unlock(&tf_memory_mutex);
 
     DPRINTK("EXIT, succeed\n");
     return 0;
@@ -2847,6 +2829,9 @@ static long tf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) {
         case TF_MODEL_POOL_FREE:
             retval = tf_ioctl_model_pool_free(dev, (void __user *)arg);
             break;
+        case TF_REPORT_TIMEOUT:
+            retval = tf_report_timeout(dev, (void __user *)arg);
+            break;
         default:
             DPRINTK("error cmd\n");
             retval = -EINVAL;
@@ -3132,18 +3117,23 @@ static int __init tf_init_module(void)
     }
 
     for (c = 0; c < chips; c++) {
+        u32 high;
+
         DPRINTK("init chip %d\n", c);
         gap = chipGap * c;
+        /* Same per-chip base as the reserved DDR allocator. Single-chip
+         * systems have zero gap and must not divide by (chips / 2). */
+        high = upper_32_bits(ddrStart + gap);
 
         tfacc_full_enable(gap + TFACC_BL_CLK_BASE);
         tfacc_full_enable(gap + TFACC_BR_CLK_BASE);
         tfacc_lite_enable(gap + TFACC_L_CLK_BASE);
         tfacc_lite_enable(gap + TFACC_R_CLK_BASE);
 
-        tfacc_full_acp(gap + TFACC0_FULL_ACP_BASE, 0x80 / (chips / 2) * c + (ddrStart >> 32));
-        tfacc_full_acp(gap + TFACC1_FULL_ACP_BASE, 0x80 / (chips / 2) * c + (ddrStart >> 32));
-        tfacc_full_acp(gap + TFACC2_FULL_ACP_BASE, 0x80 / (chips / 2) * c + (ddrStart >> 32));
-        tfacc_full_acp(gap + TFACC3_FULL_ACP_BASE, 0x80 / (chips / 2) * c + (ddrStart >> 32));
+        tfacc_full_acp(gap + TFACC0_FULL_ACP_BASE, high);
+        tfacc_full_acp(gap + TFACC1_FULL_ACP_BASE, high);
+        tfacc_full_acp(gap + TFACC2_FULL_ACP_BASE, high);
+        tfacc_full_acp(gap + TFACC3_FULL_ACP_BASE, high);
 
         if (!skipFullSwRst) {
             tfacc_full_enable_cache(gap + TFACC0_BASE, gap + TFACC1_BASE, gap + TFACC0_CACHE_BASE, gap + TFACC1_CACHE_BASE, gap + TFACC_BL_CLK_BASE, gap+TFACC0_FULL_ACP_BASE);
