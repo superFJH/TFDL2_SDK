@@ -1,149 +1,111 @@
-# COCO YOLO 系列在coco2017 val数据集上的精度数据
+# YOLOv8、YOLO11、YOLO26 在 COCO val2017 上的 mixed INT8 精度
 
-## ————————————————YOLO11——————————————————————
+2026-12-28 在 NPU40T 上实测。每组均使用 COCO val2017 **全部 5000 张图片**，输入尺寸参数为 `imgsz=640`。YOLOv8、YOLO11 和 YOLO26 各覆盖 n、s、m、l、x 五档，YOLO26 分别评测常规头和端到端头。
 
-### YOLO11S
-```
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.458
- Average Precision  (AP) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.629
- Average Precision  (AP) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.495
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.281
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.505
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.632
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=  1 ] = 0.356
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets= 10 ] = 0.590
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.643
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.460
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.699
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.805
- Average Recall     (AR) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.860
- Average Recall     (AR) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.697
-```
+AP 指 COCO bbox mAP@0.50–0.95。表中指标采用 100 分制，差值为 mixed INT8 实测 AP 减去对应检测头的官方 AP，单位为点。官方值取自 Ultralytics 的 [YOLOv8](https://docs.ultralytics.com/models/yolov8/)、[YOLO11](https://docs.ultralytics.com/models/yolo11/) 和 [YOLO26](https://docs.ultralytics.com/models/yolo26/) 检测结果。差值也受模型转换和评测环境影响。
 
-### YOLO11M
-```
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.509
- Average Precision  (AP) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.680
- Average Precision  (AP) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.554
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.327
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.563
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.672
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=  1 ] = 0.383
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets= 10 ] = 0.638
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.687
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.508
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.744
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.834
- Average Recall     (AR) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.887
- Average Recall     (AR) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.749
-```
+## 常规检测头 + NMS
 
-### YOLO11L
-```
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.525
- Average Precision  (AP) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.695
- Average Precision  (AP) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.576
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.355
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.587
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.677
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=  1 ] = 0.391
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets= 10 ] = 0.650
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.699
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.514
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.760
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.851
- Average Recall     (AR) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.895
- Average Recall     (AR) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.763
-```
+模型输出 `[1, 84, N]`，由验证器执行多标签 NMS。YOLO26 使用一对多检测头，对照官方默认头的 AP。
 
-### YOLO11X
-```
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.540
- Average Precision  (AP) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.711
- Average Precision  (AP) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.588
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.372
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.592
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.678
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=  1 ] = 0.398
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets= 10 ] = 0.662
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.709
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.551
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.763
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.858
- Average Recall     (AR) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.900
- Average Recall     (AR) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.772
-```
+| 模型 | mixed AP | 官方 AP | 差值（点） | AP50 | AP75 | 小目标 AP | 中目标 AP | 大目标 AP |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| YOLOv8n | **36.84** | 37.3 | -0.46 | 51.98 | 40.04 | 18.29 | 40.60 | 52.52 |
+| YOLOv8s | **44.69** | 44.9 | -0.21 | 61.52 | 48.33 | 25.87 | 49.68 | 60.66 |
+| YOLOv8m | **50.12** | 50.2 | -0.08 | 67.01 | 54.48 | 32.25 | 55.83 | 66.13 |
+| YOLOv8l | **52.71** | 52.9 | -0.19 | 69.63 | 57.58 | 35.29 | 58.15 | 68.87 |
+| YOLOv8x | **53.77** | 53.9 | -0.13 | 70.75 | 58.73 | 36.01 | 58.96 | 70.22 |
+| YOLO11n | **38.97** | 39.5 | -0.53 | 54.74 | 42.35 | 19.76 | 43.05 | 56.60 |
+| YOLO11s | **46.54** | 47.0 | -0.46 | 63.50 | 50.29 | 28.82 | 51.49 | 63.88 |
+| YOLO11m | **51.21** | 51.5 | -0.29 | 68.29 | 55.76 | 33.40 | 56.61 | 67.38 |
+| YOLO11l | **53.03** | 53.4 | -0.37 | 69.90 | 58.14 | 36.19 | 58.98 | 67.94 |
+| YOLO11x | **54.51** | 54.7 | -0.19 | 71.46 | 59.38 | 37.29 | 59.42 | 69.48 |
+| YOLO26n | **39.91** | 40.9 | -0.99 | 56.11 | 43.41 | 20.78 | 44.09 | 57.41 |
+| YOLO26s | **47.66** | 48.6 | -0.94 | 65.01 | 52.09 | 29.16 | 51.99 | 64.44 |
+| YOLO26m | **51.97** | 53.1 | -1.13 | 70.11 | 57.04 | 35.47 | 56.22 | 68.19 |
+| YOLO26l | **54.20** | 55.0 | -0.80 | 72.27 | 59.44 | 37.50 | 58.68 | 70.33 |
+| YOLO26x | **55.99** | 57.5 | -1.51 | 74.49 | 61.97 | 40.17 | 60.38 | 71.56 |
 
-## ————————————————YOLOv8——————————————————————
+## YOLO26 端到端检测头（E2E）
 
-### YOLOv8S
-```
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.445
- Average Precision  (AP) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.613
- Average Precision  (AP) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.482
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.255
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.494
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.605
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=  1 ] = 0.351
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets= 10 ] = 0.586
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.639
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.433
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.703
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.792
- Average Recall     (AR) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.854
- Average Recall     (AR) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.696
-```
+模型使用一对一检测头和 Top-K 筛选，跳过 IoU NMS。下表对照官方 E2E 的 AP。相同 PT 权重下，常规头加 NMS 的五档平均 AP 比 E2E 高 **0.88 点**。
 
-### YOLOv8M
-```
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.501
- Average Precision  (AP) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.671
- Average Precision  (AP) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.546
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.320
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.559
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.662
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=  1 ] = 0.382
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets= 10 ] = 0.634
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.683
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.507
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.746
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.833
- Average Recall     (AR) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.888
- Average Recall     (AR) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.744
+| 模型 | mixed AP | 官方 AP | 差值（点） | AP50 | AP75 | 小目标 AP | 中目标 AP | 大目标 AP |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| YOLO26n | **38.56** | 40.1 | -1.54 | 54.05 | 41.83 | 18.27 | 43.01 | 57.14 |
+| YOLO26s | **46.53** | 47.8 | -1.27 | 63.66 | 51.08 | 28.95 | 50.83 | 62.90 |
+| YOLO26m | **51.33** | 52.5 | -1.17 | 68.94 | 56.29 | 34.86 | 55.65 | 67.56 |
+| YOLO26l | **53.12** | 54.4 | -1.28 | 70.34 | 58.42 | 36.87 | 57.37 | 68.62 |
+| YOLO26x | **55.80** | 56.9 | -1.10 | 73.50 | 61.20 | 39.86 | 59.95 | 72.23 |
+
+<details>
+<summary>查看 20 组模型的平均召回率（AR）</summary>
+
+AR@1、AR@10、AR@100 分别限制每张图每类最多 1、10、100 个检测框，IoU 从 0.50 到 0.95。按目标尺寸统计的 AR 以及固定 IoU 的 AR50、AR75 均使用 `maxDets=100`。AR50、AR75 取自评测日志，换算后保留一位小数。
+
+| 模型 | 检测头 | AR@1 | AR@10 | AR@100 | 小目标 AR | 中目标 AR | 大目标 AR | AR50 | AR75 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| YOLOv8n | NMS | 31.61 | 53.04 | 58.61 | 36.29 | 65.22 | 76.62 | 80.9 | 63.8 |
+| YOLOv8s | NMS | 35.52 | 58.91 | 64.32 | 43.97 | 70.82 | 80.22 | 85.7 | 69.8 |
+| YOLOv8m | NMS | 38.23 | 63.37 | 68.35 | 51.25 | 74.47 | 83.22 | 88.7 | 74.1 |
+| YOLOv8l | NMS | 39.28 | 65.37 | 70.31 | 52.80 | 76.06 | 85.29 | 89.6 | 76.7 |
+| YOLOv8x | NMS | 39.82 | 65.96 | 70.81 | 53.99 | 76.23 | 85.31 | 90.0 | 77.3 |
+| YOLO11n | NMS | 32.31 | 53.79 | 59.36 | 36.62 | 65.83 | 77.77 | 81.4 | 64.8 |
+| YOLO11s | NMS | 35.93 | 59.70 | 65.09 | 47.16 | 70.89 | 80.99 | 86.7 | 70.7 |
+| YOLO11m | NMS | 38.46 | 64.02 | 69.04 | 51.44 | 74.76 | 83.92 | 89.0 | 75.3 |
+| YOLO11l | NMS | 39.27 | 65.44 | 70.28 | 52.28 | 76.28 | 85.51 | 89.7 | 76.9 |
+| YOLO11x | NMS | 39.94 | 66.47 | 71.21 | 55.47 | 76.67 | 85.18 | 89.9 | 77.5 |
+| YOLO26n | NMS | 32.63 | 54.30 | 59.82 | 36.51 | 66.68 | 77.97 | 82.5 | 65.1 |
+| YOLO26s | NMS | 36.69 | 61.15 | 66.56 | 48.70 | 72.33 | 81.97 | 88.0 | 72.7 |
+| YOLO26m | NMS | 38.46 | 64.56 | 69.96 | 53.35 | 74.74 | 84.16 | 90.8 | 76.9 |
+| YOLO26l | NMS | 39.32 | 66.41 | 71.74 | 56.15 | 77.14 | 85.82 | 92.0 | 78.7 |
+| YOLO26x | NMS | 40.26 | 67.29 | 72.50 | 57.79 | 77.47 | 86.20 | 92.7 | 79.8 |
+| YOLO26n | E2E | 32.09 | 53.78 | 60.03 | 37.96 | 65.10 | 77.98 | 81.0 | 64.9 |
+| YOLO26s | E2E | 36.25 | 60.94 | 67.24 | 49.89 | 72.41 | 82.34 | 87.2 | 73.4 |
+| YOLO26m | E2E | 38.44 | 64.92 | 71.34 | 55.03 | 76.23 | 85.20 | 90.3 | 78.0 |
+| YOLO26l | E2E | 39.38 | 66.50 | 72.85 | 57.37 | 78.02 | 85.99 | 91.6 | 79.6 |
+| YOLO26x | E2E | 40.32 | 67.79 | 73.66 | 58.59 | 77.93 | 87.28 | 92.2 | 80.5 |
+
+</details>
+
+## 复现评测
+
+### 环境和数据
+
+- 评测环境为 TFDL2 2.0.0、tfacc2 0.9.2、Python 3.10.12、Ultralytics 8.4.208、PyTorch 2.14.1 和 Torchvision 0.29.1。安装 `pycocotools` 2.0.11 或 `faster-coco-eval` 1.8.1 即可评分。本次用两者复核了全部 20 组 AP、AP50、AP75，结果一致。
+- 在 [coco.yaml](coco.yaml) 中将 `path` 设为 COCO 数据集根目录，保留 `val: val2017.txt`。清单应包含 5000 张验证图片，图片文件名对应标注中的图像 ID。将 `annotations.val` 指向 `instances_val2017.json`。为启用 Ultralytics 的 COCO 类别映射，验证清单的完整路径需包含 `coco` 并以 `/val2017.txt` 结尾。
+- 使用 `--calibration-method mixed` 量化的检测模型。本次校准使用 val2017 中的 32 张图片，完整评测也包含这 32 张。实际推理使用 `.quant.fb`，对应的 `.pt` 用于读取类别信息和执行端到端检测头的后处理。
+
+### 运行命令
+
+从仓库根目录运行 [val.py](val.py)。将 `MODEL_DIR` 和 `PT_DIR` 设为本机的量化模型目录和 PT 权重目录。以下示例分别保存结果，避免两种 YOLO26 检测头相互覆盖。
+
+```bash
+MODEL_DIR=/path/to/mixed-models
+PT_DIR=/path/to/pt-weights
+
+# YOLOv8 或 YOLO11，替换 m 即可切换型号
+m=yolo11s
+python3 Example/cocoEval/val.py --config Example/cocoEval/coco.yaml \
+  --model-path "$MODEL_DIR/$m.quant.fb" --pt-path "$PT_DIR/$m.pt" \
+  --model-name "$m" --core 0 --save-dir runs/coco
+
+# YOLO26 常规头，图外多标签 NMS
+python3 Example/cocoEval/val.py --config Example/cocoEval/coco.yaml \
+  --model-path "$MODEL_DIR/yolo26s_nms.quant.fb" --pt-path "$PT_DIR/yolo26s.pt" \
+  --model-name yolo26s_nms --core 0 --save-dir runs/coco
+
+# YOLO26 端到端头，模型输出停在 Top-K 之前
+python3 Example/cocoEval/val.py --config Example/cocoEval/coco.yaml \
+  --model-path "$MODEL_DIR/yolo26s.quant.fb" --pt-path "$PT_DIR/yolo26s.pt" \
+  --model-name yolo26s_e2e --core 0 --save-dir runs/coco --raw-end2end
 ```
 
-### YOLOv8L
-```
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.526
- Average Precision  (AP) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.695
- Average Precision  (AP) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.574
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.350
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.582
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.689
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=  1 ] = 0.393
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets= 10 ] = 0.652
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.702
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.522
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.760
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.856
- Average Recall     (AR) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.895
- Average Recall     (AR) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.767
-```
+仅当端到端模型输出为 Top-K 前的 `[1, N, 84]`（xyxy 和 80 个类别分数）时使用 `--raw-end2end`。常规头输出 `[1, 84, N]` 或端到端模型已输出最终检测框 `[1, N, 6]` 时，省略该参数。
 
-### YOLO11X
-```
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.537
- Average Precision  (AP) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.707
- Average Precision  (AP) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.587
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.358
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.588
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.700
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=  1 ] = 0.399
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets= 10 ] = 0.658
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.707
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.534
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.762
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.850
- Average Recall     (AR) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.898
- Average Recall     (AR) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.771
-```
+### 核对结果
+
+查看 `runs/coco/<模型名>/coco_metrics.json`，确认 `images=5000`。将其中的 `AP`、`AP50`、`AP75` 乘以 100 即可与表格对照。例如 YOLO11s 的 `AP=0.465426` 对应 **46.54**。逐框预测保存在同目录的 `predictions.json`。Ultralytics 进度输出中的 `all` 行采用另一种统计方法。
+
+- **输入**　`rect=True`、`batch=1`、`stride=32`、`pad=0.5`。例如 480×640 的原图补边后，NPU 输入为 RGB uint8 张量 `[1, 3, 512, 672]`。本次共用到 28 种尺寸，验证器在一轮评测内按尺寸缓存执行器。
+- **后处理**　`conf=0.001`、`max_det=300`，常规头使用 `iou=0.7` 的多标签 NMS。框还原沿用 dataloader 的 `ratio_pad`，本次未启用 `--legacy-scale`。COCO AP 按 `maxDets=100` 计算。
