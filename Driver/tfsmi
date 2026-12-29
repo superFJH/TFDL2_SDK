@@ -209,20 +209,33 @@ class ProgressTracker:
         self.rows = None
         self.last = None
         self.since = [None] * cores
+        self.begin_window()
+
+    def begin_window(self):
+        # Stall timers and the last observation survive a window boundary.
+        # Evidence of work only describes this window.
+        self.inflight = [0] * len(self.since)
+        self.changes = [0] * len(self.since)
 
     def observe(self, rows, now):
         gap = self.last is None or not 0 <= now - self.last <= 0.5
         for i, row in enumerate(rows):
             head, tail, ack = row[:3]
-            if not tail or head == tail == ack:
+            # The SDK clears tail during setup. A lease or reset counter
+            # change alone is not a job. Two different *completed* queues
+            # are evidence of work, even with no outstanding fetch sampled.
+            if (tail and not gap and row[4] == self.rows[i][4]
+                    and row[:3] != self.rows[i][:3]):
+                self.changes[i] += 1
+            if tail and (head != tail or ack != tail):
+                self.inflight[i] += 1
+                if gap or self.since[i] is None or row[:5] != self.rows[i][:5]:
+                    self.since[i] = now
+            else:
                 self.since[i] = None
-            elif gap or self.since[i] is None or row[:5] != self.rows[i][:5]:
-                # Command consumption, new submission, result acknowledgement,
-                # lease handoff or a successful maintenance reset.
-                self.since[i] = now
         self.rows, self.last = rows, now
 
-    def health(self, i, active, args):
+    def health(self, i, reserved, args):
         if self.rows is None:
             return dict(state="UNKNOWN", reason="no_progress_source", healthy=None,
                         stall_seconds=None, reset_total=None, quarantined=None)
@@ -239,9 +252,11 @@ class ProgressTracker:
             reason = "queue_head" if head != tail else "result_ack"
             state = "STALLED" if head != tail and age >= args.stall_seconds else "SUSPECT"
             stalled = age
-        elif active or self.since[i] is not None:
+        elif self.inflight[i] or self.changes[i]:
             state = "RUNNING"
-        return dict(state=state, reason=reason, healthy=state in ("RUNNING", "IDLE"),
+        elif reserved:
+            state = "RESERVED"
+        return dict(state=state, reason=reason, healthy=state in ("RUNNING", "IDLE", "RESERVED"),
                     stall_seconds=stalled, reset_total=resets,
                     quarantined=None if fault is None else bool(fault),
                     queue_head=head, queue_tail=tail, result_head=ack)
@@ -265,6 +280,7 @@ def accumulate(previous, samples, pending, totals, elapsed):
 def collect(reader, args, previous=None):
     n = reader.cores
     tracker = reader.tracker
+    tracker.begin_window()
     pending = [0] * n
     samples = 0
     totals = [[0, 0] for _ in range(n)]
@@ -304,23 +320,47 @@ def collect(reader, args, previous=None):
     elapsed = now - start
     timestamp = time.time()
     local_table = args.listen is None and args.format == "table"
-    status = reader.status(local_table)
+    # Ownership distinguishes a reserved sibling from a free core. Only
+    # the local table may expose the actual process identifier.
+    status = reader.status(True)
     status.validate(n)
     data = snapshot(status, reader.name, timestamp, elapsed, samples, pending, totals,
                     args.bytes_per_count, args.peak_gbps)
     if args.listen:
         data["cumulative"] = accumulate(previous, samples, pending, totals, elapsed)
+    add_core_activity(data, tracker, status.owners, args, local_table)
+    return data
+
+
+def add_core_activity(data, tracker, owners, args, local_table):
+    def average(cores):
+        values = [c["estimated_utilization_ratio"] for c in cores]
+        return None if None in values else sum(values) / len(values)
+
     data["healthy"] = True if tracker.rows is not None else None
     for chip in data["chips"]:
-        for core in chip["cores"]:
+        cores = chip["cores"]
+        for core in cores:
             i = core["id"]
             core["type"] = "Full" if i % PER_CHIP < 4 else "Lite"
-            core["health"] = tracker.health(i, pending[i], args)
-            if core["health"]["healthy"] is False:
+            health = core["health"] = tracker.health(i, owners[i] > 0, args)
+            # In-flight samples estimate occupancy. A pointer change alone
+            # cannot tell us how much of the interval the task occupied.
+            core["queue_change_samples"] = tracker.changes[i] if tracker.rows is not None else None
+            core["estimated_utilization_ratio"] = (
+                tracker.inflight[i] / data["samples"] if health["healthy"] else None)
+            if health["healthy"] is False:
                 data["healthy"] = False
-            if local_table and status.owners[i] > 0:
-                core["owner_tgid"] = status.owners[i]
-    return data
+            if local_table and owners[i] > 0:
+                core["owner_tgid"] = owners[i]
+        chip["estimated_utilization_ratio"] = average(cores)
+        chip["full_estimated_utilization_ratio"] = average(cores[:4])
+        chip["lite_estimated_utilization_ratio"] = average(cores[4:])
+        chip["running_cores"] = (sum(c["health"]["state"] == "RUNNING" for c in cores)
+                                 if tracker.rows is not None else None)
+    data["estimated_utilization_ratio"] = average([c for chip in data["chips"] for c in chip["cores"]])
+    data["running_cores"] = (sum(chip["running_cores"] for chip in data["chips"])
+                             if tracker.rows is not None else None)
 
 
 def snapshot(status, source, timestamp, elapsed, samples, pending, totals, scale, peak):
@@ -357,11 +397,81 @@ def snapshot(status, source, timestamp, elapsed, samples, pending, totals, scale
 
 def health_summary(data):
     return dict(up=True, healthy=data["healthy"], timestamp_seconds=data["timestamp_seconds"],
-                source=data["source"], cores=[dict(id=c["id"], type=c["type"], **c["health"])
-                                             for chip in data["chips"] for c in chip["cores"]])
+                source=data["source"], running_cores=data["running_cores"],
+                cores=[dict(id=c["id"], type=c["type"],
+                            estimated_utilization_ratio=c["estimated_utilization_ratio"], **c["health"])
+                       for chip in data["chips"] for c in chip["cores"]])
 
 
-def table(data, health_only=False):
+def utilization(value):
+    if value is None:
+        return "N/A"
+    if 0 < value < .001:
+        return "<0.1%"
+    return f"{value:.1%}"
+
+
+def overview(data, stamp):
+    def bandwidth(axi):
+        if axi is None:
+            return "N/A"
+        total = axi["estimated_read_bytes_per_second"] + axi["estimated_write_bytes_per_second"]
+        return f"{total / 1e9:.2f}"
+
+    def memory(pool):
+        return f"{pool['allocated_bytes']/2**20:.0f}/{pool['capacity_bytes']/2**20:.0f} MiB"
+
+    def row(core, kind, state, util, bw, pid):
+        return f" {core:>4}  {kind:4}  {state:12}  {util:26}  {bw:>9}  {pid:>8}"
+
+    header = row("Core", "Type", "State", "NPU-Util~", "BW~ GB/s", "PID")
+    rule = "-" * len(header)
+    total = utilization(data.get("estimated_utilization_ratio"))
+    lines = [f"TFSMI  {stamp}   NPU-Util~ {total:>6}   clients {data['clients']}"
+             f"   {data['interval_seconds']:.2f}s   {data['source']}"]
+    bursts = False
+    for chip in data["chips"]:
+        full = utilization(chip.get("full_estimated_utilization_ratio"))
+        lite = utilization(chip.get("lite_estimated_utilization_ratio"))
+        ratio = (chip["axi"] or {}).get("estimated_bandwidth_ratio")
+        share = f" ({ratio:.0%})" if ratio is not None else ""
+        running = chip.get("running_cores")
+        lines += ["=" * len(header),
+                  f"Chip {chip['id']}   {running if running is not None else '-'}/8 running"
+                  f"   Full~ {full:>6}   Lite~ {lite:>6}   BW~ {bandwidth(chip['axi'])} GB/s{share}",
+                  f"Memory   Reserved {memory(chip['reserved'])}    HugePage {memory(chip['hugepage'])}",
+                  rule, header, rule]
+        alerts = []
+        for c in chip["cores"]:
+            h = c.get("health", {})
+            state = h.get("state", "UNKNOWN")
+            value = c.get("estimated_utilization_ratio")
+            label = utilization(value)
+            if state == "RUNNING" and value == 0:
+                label = "burst"
+                bursts = True
+            bar = ""
+            if value is not None:
+                filled = max(1, round(value * 16)) if value else 0
+                bar = "[" + "#" * filled + "-" * (16 - filled) + "]"
+            lines.append(row(c["id"], c.get("type", "-"), state, f"{label:>6}  {bar}",
+                             bandwidth(c["axi"]), c.get("owner_tgid", "-")))
+            if h.get("healthy") is False:
+                age = f" {h['stall_seconds']:.1f}s" if h["stall_seconds"] else ""
+                alerts.append(f"Core {c['id']}  {h['reason']}{age}")
+        lines.append(rule)
+        lines.extend(alerts)
+    lines.append("NPU-Util~ = in-flight samples    BW~ = estimated AXI read + write")
+    if bursts:
+        lines.append("burst = queue advanced between polls, duration unknown")
+    if not data["axi_valid"]:
+        lines.append("AXI counters discontinuous, bandwidth unavailable for this window")
+    if data.get("healthy") is None:
+        lines.append("Queue progress unavailable. Check --details or upgrade tfacc2.")
+    return "\n".join(lines)
+
+
+def table(data, health_only=False, details=False):
     def percent(value):
         return f"{value:.1%}"
 
@@ -372,6 +482,8 @@ def table(data, health_only=False):
                         for d in ("read", "write"))
 
     stamp = time.strftime("%F %T", time.localtime(data["timestamp_seconds"]))
+    if not health_only and not details:
+        return overview(data, stamp)
     if health_only:
         lines = [f"TFSMI  {stamp}  {data['source']}  {data['interval_seconds']:.3f}s",
                  " Core  Type     TGID    Head    Tail  Result  State          Stall(s)  Resets  Reason"]
@@ -396,18 +508,20 @@ def table(data, health_only=False):
             p = chip[key]
             pools.append(f"{key} {p['allocated_bytes']/2**20:.1f}/{p['capacity_bytes']/2**20:.1f} MiB")
         lines += ["", f"Chip {chip['id']}   " + "   ".join(pools),
-                  " Core     TGID    Lock15s   Pending       Read~      Write~  State          Stall(s)"]
+                  " Core     TGID    Lock15s   Pending     Util~       Read~      Write~  State          Stall(s)"]
         for c in chip["cores"]:
             owner = c.get("owner_tgid") or "-"
             health = c.get("health", {})
             stall = health.get("stall_seconds")
             duration = f"{stall:.2f}" if stall else "-"
             lines.append(f"{c['id']:5} {owner:>8} {c['lock_ratio_15s']:10.1%}"
-                         f" {c['queue_pending_ratio']:9.1%} {bandwidth(c['axi'])}"
+                         f" {c['queue_pending_ratio']:9.1%} {utilization(c.get('estimated_utilization_ratio')):>9}"
+                         f" {bandwidth(c['axi'])}"
                          f"  {health.get('state', 'UNKNOWN'):12} {duration:>10}")
         ratio = (chip["axi"] or {}).get("estimated_bandwidth_ratio")
         suffix = f"   ~{ratio:.1%} of {data['peak_gbps_per_chip']:g} GB/s" if ratio is not None else ""
-        lines.append(f" Chip{'':19} {chip['queue_pending_ratio']:9.1%} {bandwidth(chip['axi'])}{suffix}")
+        lines.append(f" Chip{'':19} {chip['queue_pending_ratio']:9.1%}"
+                     f" {utilization(chip.get('estimated_utilization_ratio')):>9} {bandwidth(chip['axi'])}{suffix}")
     if not data["axi_valid"]:
         lines.append("AXI counters discontinuous, bandwidth unavailable for this window")
     return "\n".join(lines)
@@ -441,6 +555,9 @@ def prometheus(data):
         metric("queue_samples", "Polls in the latest window.", data["samples"])
         metric("clients", "Open driver PID slots excluding this collector.", data["clients"])
         metric("cores", "Detected TFACC cores.", data["core_count"])
+        if data.get("estimated_utilization_ratio") is not None:
+            metric("utilization_ratio", "Mean estimated utilization across all cores.",
+                   data["estimated_utilization_ratio"])
         metric("axi_valid", "Counter continuity check passed.", int(data["axi_valid"]))
         metric("axi_bytes_per_count", "Configured AXI scaling assumption.", data["bytes_per_count"])
         history = data.get("cumulative")
@@ -452,6 +569,9 @@ def prometheus(data):
             metric("lock_ratio", "Mean core lock occupancy.", ratio, window=window)
         for chip in data["chips"]:
             cid = chip["id"]
+            if chip.get("estimated_utilization_ratio") is not None:
+                metric("chip_utilization_ratio", "Mean estimated utilization across chip cores.",
+                       chip["estimated_utilization_ratio"], chip=cid)
             if chip["axi"] and "estimated_bandwidth_ratio" in chip["axi"]:
                 metric("axi_estimated_bandwidth_ratio", "Estimated total AXI rate over chip reference.",
                       chip["axi"]["estimated_bandwidth_ratio"], chip=cid)
@@ -466,6 +586,14 @@ def prometheus(data):
                 metric("core_lock_ratio", "Driver lock occupancy over 15s.",
                       core["lock_ratio_15s"], **labels)
                 h = core.get("health", {})
+                if core.get("estimated_utilization_ratio") is not None:
+                    metric("core_utilization_ratio", "Estimated fraction of samples with work in flight.",
+                           core["estimated_utilization_ratio"], **labels)
+                if core.get("queue_change_samples") is not None:
+                    metric("core_queue_change_samples", "Polls showing a change to a nonempty queue or result.",
+                           core["queue_change_samples"], **labels)
+                    metric("core_running", "Core showed work in this window and has no health alert.",
+                           int(h["state"] == "RUNNING"), **labels)
                 metric("core_health_known", "Queue progress telemetry is available.",
                        int(h.get("healthy") is not None), **labels)
                 if h.get("healthy") is not None:
@@ -609,6 +737,7 @@ def parse_args(argv=None):
     parser.add_argument("--suspect-seconds", type=float, default=2, help="no-progress warning threshold")
     parser.add_argument("--stall-seconds", type=float, default=5, help="queue head timeout threshold")
     action = parser.add_mutually_exclusive_group()
+    action.add_argument("--details", action="store_true", help="show lock, pending, read and write counters")
     action.add_argument("--health", action="store_true", help="show per-core queue progress and health")
     action.add_argument("--reset", action="store_true", help="offline soft reset and test of the selected pair")
     action.add_argument("--reset-all", action="store_true", help="offline soft reset and test of all pairs")
@@ -641,6 +770,8 @@ def parse_args(argv=None):
         return args
     if args.core is not None or args.dry_run:
         parser.error("--core and --dry-run require offline maintenance")
+    if args.details and (args.listen is not None or args.format != "table"):
+        parser.error("--details only applies to the local table")
     if args.c is not None:
         if args.loop or args.listen or args.count is not None:
             parser.error("-c count conflicts with --loop, --listen or --count")
@@ -683,7 +814,7 @@ def main():
             else:
                 if args.loop and sys.stdout.isatty():
                     print("\033[H\033[2J", end="")
-                print(table(data, args.health), flush=True)
+                print(table(data, args.health, args.details), flush=True)
             remaining -= 1
         if args.health and not data["healthy"]:
             return 3

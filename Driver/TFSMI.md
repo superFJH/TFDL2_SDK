@@ -29,12 +29,29 @@ sudo ./tfsmbios --firmware-only     # 仅读 Linux 固件接口，不打开 /dev
 ```sh
 sudo ./tfsmi                           # 采集 1 秒，显示一次
 sudo ./tfsmi -l -i 2                   # 每个窗口 2 秒，Ctrl+C 退出
+sudo ./tfsmi --details                 # 查看 Lock15s、Pending、分方向带宽等明细
 sudo ./tfsmi --json -c 3               # 3 行独立 JSON
 sudo ./tfsmi --format prometheus       # 单次文本输出
 sudo ./tfsmi --listen                  # 默认仅监听 127.0.0.1:9835
 ```
 
 `-i` 的范围为 0.1–300 秒。队列默认约每 5 ms 读一次，并加入 ±10% 抖动以减轻与周期性任务同步的问题。`--poll-ms` 可设为 1–100，调小会增加 MMIO 访问。短窗口要同时看样本数。
+
+### 如何看利用率
+
+默认表格第一行给出整机 `NPU-Util~`。每片显示本窗口有过活动的核数、Full 和 Lite 各自的平均利用率、估算读写总带宽和内存池用量。逐核行显示状态、百分比、条形图、估算带宽和窗口结束时观察到的持有者 PID（TGID）。同一进程能持有多个核，一个窗口内也可能多次换进程。
+
+| 读数 | 含义 |
+|---|---|
+| NPU-Util~ | 队列 0 中有任务尚未确认完成的样本数除以总样本数。尾指针非零，且命令头或结果确认头与尾指针不同，即计入一次。 |
+| RUNNING | 窗口内采到过未完成任务，或观察到新的队列进度。即使窗口结束时任务已经完成，仍保留 RUNNING。 |
+| burst | 观察到队列变化，但没有一次采中任务执行期。只能确认发生过活动，无法测出持续时间。 |
+| RESERVED | 采样结束时有持有者，本窗口没看到该核执行任务。相邻核共用缓存时常见。 |
+| N/A | 无进度数据或存在告警。只要组内有核无法估算，该组平均值也显示 N/A。 |
+
+例如 `Head/Tail/Result` 从 `207/207/207` 变为 `206/206/0` 再变为 `80/80/80`，三个样本的 Pending 均为零。第二次采样时结果尚未确认，因此 NPU-Util~ 为 33.3%。只采到首尾两个完成状态时显示 `RUNNING / burst`，不把整个采样间隔计为忙碌。仅换锁、复位清零或缓存控制器有流量都不足以判定运行。
+
+百分比估算的是任务从提交到软件确认完成的时间占比，包含排队和软件确认延迟。它无法衡量 MAC 忙周期、实际 TOPS 或峰值算力达成率。整机、芯片和核类型按核等权平均。任务在两次采样间执行完毕且指针完全相同，仍可能漏采。查看短任务可用 `sudo ./tfsmi -l --poll-ms 1`，长期巡检优先用 `-l` 保留跨窗口停滞计时。
 
 ## 逐核停滞诊断
 
@@ -49,8 +66,9 @@ sudo ./tfsmi --health -l --suspect-seconds 3 --stall-seconds 10
 
 | State | 依据 | 处理建议 |
 |---|---|---|
-| IDLE | 未看到待取命令或待确认结果 | 短任务可能落在采样间隙 |
-| RUNNING | 窗口中有待取命令，或仍在等待且未达告警时间 | 持续观察 |
+| IDLE | 未观察到任务活动或持有者 | 短任务可能落在采样间隙 |
+| RESERVED | 观察到持锁，没有观察到任务活动 | 查看同对另一核 |
+| RUNNING | 窗口内有未完成任务或看到队列变化 | 结合 NPU-Util~ 判断繁忙程度 |
 | SUSPECT | 连续 2 秒未观察到进度 | 查看 Reason 和业务日志 |
 | STALLED | 待取队列连续 5 秒无进度，或驱动锁存了 SDK 超时 | 确认任务、停止向受影响核对派发新任务 |
 | QUARANTINED | 驱动隔离了整个核对 | 查看同对另一核及内核日志 |
@@ -97,6 +115,8 @@ curl -fsS http://127.0.0.1:9835/metrics
 
 `/healthz` 和 `tfsmi_up` 只反映采集器状态。云端应根据 `/v1/health` 的核列表或以下指标告警。所有 HTTP 接口仅用于读取。普通 JSON 的 `chips[].cores[].health` 包含同一套诊断字段。
 
+`/v1/status` 和 `--json` 在整机、芯片和核三级提供 `estimated_utilization_ratio`（0–1）。整机和芯片有 `running_cores`，每片另有 `full_estimated_utilization_ratio` 和 `lite_estimated_utilization_ratio`。逐核 `queue_change_samples` 统计窗口内观察到队列或结果指针变化且当前尾指针非零的次数，无法换算成实际完成任务数。`burst` 对应 `health.state=RUNNING` 且观测比例为 0。无有效利用率时 JSON 为 null，Prometheus 省略相应比例。
+
 HTTP 请求共享最近一次完成的采样，抓取不会触发硬件访问。首个窗口结束后就绪。过期阈值取 3 秒和 3 倍采样间隔中的较大者。驱动读取出错后每 2 秒重试。采集器重启或重新连接驱动时累计量重新开始。HTTP 与 JSON 不含 PID、命令行和物理地址。
 
 如果需要常驻采集，按以下步骤安装或更新服务。
@@ -123,6 +143,14 @@ scrape_configs:
 ### 常用 PromQL
 
 ```promql
+# 最新窗口估算利用率，分别按整机、芯片、单核显示百分比
+100 * tfsmi_utilization_ratio
+100 * tfsmi_chip_utilization_ratio
+100 * tfsmi_core_utilization_ratio
+
+# 有活动但执行期落在采样间隙的核
+(tfsmi_core_running == 1) and (tfsmi_core_utilization_ratio == 0)
+
 # 每个芯片近 5 分钟的平均队列活跃度，百分比
 100 * avg by (job, instance, chip) (rate(tfsmi_core_queue_pending_samples_total[5m]))
   / on (job, instance) group_left rate(tfsmi_queue_samples_total[5m])
